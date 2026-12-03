@@ -3,9 +3,15 @@ import SwiftUI
 final class PasswordViewModel: ObservableObject {
     @Published var password = ""
     @Published var copied = false
-    @Published private(set) var options = PasswordOptions()
+    @Published private(set) var options: PasswordOptions
+    private let saveOptions: (PasswordOptions) -> Void
 
-    init() {
+    init(
+        loadOptions: () -> PasswordOptions = { PreferencesManager.shared.passwordOptions },
+        saveOptions: @escaping (PasswordOptions) -> Void = { PreferencesManager.shared.passwordOptions = $0 }
+    ) {
+        self.options = loadOptions().clamped()
+        self.saveOptions = saveOptions
         regenerate()
     }
 
@@ -13,21 +19,24 @@ final class PasswordViewModel: ObservableObject {
         password = PasswordGenerator.generate(options: options) ?? ""
     }
 
-    /// 修改任一开关后立即重新生成
+    /// 修改任一开关后持久化偏好并立即重新生成
     func binding(_ keyPath: WritableKeyPath<PasswordOptions, Bool>) -> Binding<Bool> {
         Binding(
             get: { [weak self] in self?.options[keyPath: keyPath] ?? false },
             set: { [weak self] newValue in
                 guard let self else { return }
                 options[keyPath: keyPath] = newValue
+                saveOptions(options)
                 regenerate()
             }
         )
     }
 
     func setLength(_ length: Int) {
-        guard length != options.length else { return }
-        options.length = length
+        let clamped = min(PasswordOptions.lengthRange.upperBound, max(PasswordOptions.lengthRange.lowerBound, length))
+        guard clamped != options.length else { return }
+        options.length = clamped
+        saveOptions(options)
         regenerate()
     }
 

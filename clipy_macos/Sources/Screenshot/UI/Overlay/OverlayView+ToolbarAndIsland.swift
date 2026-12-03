@@ -673,6 +673,12 @@ extension OverlayView {
         }
     }
 
+    func setOverlayStatus(_ message: String?) {
+        guard overlayStatusMessage != message else { return }
+        overlayStatusMessage = message
+        needsDisplay = true
+    }
+
     // MARK: - Toolbar Layout
 
     /// Rebuild toolbar button content. Call when tool, color, or state changes — NOT on every draw.

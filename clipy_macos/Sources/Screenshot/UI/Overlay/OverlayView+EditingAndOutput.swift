@@ -806,6 +806,7 @@ extension OverlayView {
         overlayErrorTimer?.invalidate()
         overlayErrorTimer = nil
         overlayErrorMessage = nil
+        overlayStatusMessage = nil
         hoveredWindowRect = nil
         isRecording = false
         // Webcam setup preview (if any) — clear so a reused overlay doesn't

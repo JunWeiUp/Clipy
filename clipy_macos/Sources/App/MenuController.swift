@@ -60,13 +60,28 @@ class MenuController: NSObject {
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
 
-    private func buildSnippetSubmenu(for folder: SnippetFolder) -> NSMenu {
+    func buildSnippetSubmenu(for folder: SnippetFolder) -> NSMenu {
         let menu = AppMenuStyle.menu()
         let search = actionItem(L10n.t(.searchHistory), symbol: "magnifyingglass", action: #selector(openSearch))
         if PreferencesManager.shared.isSearchGlobalShortcutEnabled {
             AppMenuStyle.applyShortcut(PreferencesManager.shared.searchHistoryShortcut, to: search)
         }
         menu.addItem(search)
+        let randomPassword = actionItem(L10n.t(.quickRandomPassword), symbol: "key.horizontal",
+                                        action: #selector(generateRandomPasswordFromMenu))
+        let passwordSummary = PreferencesManager.shared.passwordOptions.summary(
+            chinese: PreferencesManager.shared.appLanguage == .zh
+        )
+        randomPassword.toolTip = L10n.format(.quickRandomPasswordHint, passwordSummary)
+        menu.addItem(randomPassword)
+        if let lastDevice = QuickDeviceSender.resolvedLastSentDevice() {
+            let sendTitle = L10n.format(.quickSendToLastDevice, AppMenuStyle.compactTitle(lastDevice.displayName))
+            let sendItem = actionItem(sendTitle, symbol: "paperplane", action: #selector(sendClipboardToLastDeviceFromMenu))
+            let chinese = PreferencesManager.shared.appLanguage == .zh
+            sendItem.toolTip = QuickClipboardSendPayload.read()?.summary(chinese: chinese)
+                ?? L10n.t(.quickSendDefaultHint)
+            menu.addItem(sendItem)
+        }
         menu.addItem(.separator())
         menu.addItem(AppMenuStyle.header(AppMenuStyle.compactTitle(folder.title)))
         if folder.snippets.isEmpty {
@@ -138,12 +153,12 @@ class MenuController: NSObject {
     private func performPanelAction(_ action: MenuBarPanelModel.Action) {
         switch action {
         case .search(let query):
-            NSApp.activate(ignoringOtherApps: true)
+            AppWindowPresentation.activateApplication()
             MainWindow.shared.showHistory(initialQuery: query)
         case .snippets: openSnippetEditor()
         case .preferences: openPreferences()
         case .syncSettings:
-            NSApp.activate(ignoringOtherApps: true)
+            AppWindowPresentation.activateApplication()
             MainWindow.shared.showDevices(page: .devices)
         case .notifications: openNotifications()
         case .word: openWordLookup()
@@ -156,7 +171,7 @@ class MenuController: NSObject {
                 controlPanelStorage?.model.notice = nil
             }
         case .keepAwakeSettings:
-            NSApp.activate(ignoringOtherApps: true)
+            AppWindowPresentation.activateApplication()
             MainWindow.shared.showTools(.keepAwake)
         case .region: startScreenshotRegion()
         case .window: startScreenshotWindow()
@@ -204,12 +219,32 @@ class MenuController: NSObject {
         }
     }
 
+    @objc private func generateRandomPasswordFromMenu() {
+        let password = PasswordGenerator.generateQuick(options: PreferencesManager.shared.passwordOptions)
+        guard !password.isEmpty else { return }
+        clipboardManager.copyToPasteboard(.text(password))
+    }
+
+    @objc private func sendClipboardToLastDeviceFromMenu() {
+        guard let target = QuickDeviceSender.resolvedLastSentDevice() else { return }
+        QuickDeviceSender.sendCurrentClipboard(to: target) { result in
+            switch result {
+            case .success:
+                break
+            case .failure(.emptyClipboard):
+                Self.showSendFailedAlert(detail: L10n.t(.quickSendEmptyClipboard))
+            case .failure(.folderPreparationFailed):
+                Self.showSendFailedAlert(detail: L10n.t(.folderSendPreparationFailed))
+            case .failure(.sendFailed):
+                Self.showSendFailedAlert()
+            }
+        }
+    }
+
     func sendText(to peerId: String) {
         // Resolve display name for the dialog title
         let deviceName = SyncManager.shared.availableDeviceEntries.first(where: { $0.peerId == peerId })?.displayName ?? peerId
         appLog("Send Text clicked for peer: \(peerId)")
-
-        NSApp.activate(ignoringOtherApps: true)
 
         let alert = NSAlert()
         alert.messageText = L10n.format(.chooseTextToSend, deviceName)
@@ -229,7 +264,7 @@ class MenuController: NSObject {
         textField.cell?.isScrollable = true
         alert.accessoryView = textField
 
-        let response = alert.runModal()
+        let response = AppWindowPresentation.runModal(alert)
         guard response == .alertFirstButtonReturn else { return }
 
         let content = textField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -247,8 +282,6 @@ class MenuController: NSObject {
         let deviceName = SyncManager.shared.availableDeviceEntries.first(where: { $0.peerId == peerId })?.displayName ?? peerId
         appLog("Send File clicked for peer: \(peerId)")
 
-        NSApp.activate(ignoringOtherApps: true)
-
         let openPanel = NSOpenPanel()
         openPanel.canChooseFiles = true
         openPanel.canChooseDirectories = true
@@ -257,7 +290,7 @@ class MenuController: NSObject {
         openPanel.prompt = L10n.t(.send)
 
         // Use runModal to ensure the dialog appears and blocks until a choice is made
-        let response = openPanel.runModal()
+        let response = AppWindowPresentation.runModal(openPanel)
         if response == .OK, let url = openPanel.url {
             appLog("Selected file: \(url.lastPathComponent), sending...")
             SyncManager.shared.sendFileToPeer(at: url, peerId: peerId) { success, error in
@@ -269,50 +302,50 @@ class MenuController: NSObject {
     }
 
     private static func showSendFailedAlert(detail: String? = nil) {
-        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = detail ?? L10n.t(.sendFailed)
         alert.alertStyle = .warning
         alert.addButton(withTitle: L10n.t(.ok))
-        alert.runModal()
+        AppWindowPresentation.runModal(alert)
     }
     
     @objc private func openNotifications() {
+        AppWindowPresentation.activateApplication()
         MainWindow.shared.showNotifications()
     }
 
     @objc private func openPreferences() {
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.activateApplication()
         MainWindow.shared.showSettings()
     }
 
     @objc private func openScreenshotPreferences() {
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.activateApplication()
         MainWindow.shared.showSettings(page: ScreenshotSettingsView.pagePrefix + "capture")
     }
     
     @objc private func openSnippetEditor() {
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.activateApplication()
         MainWindow.shared.show(.snippets)
     }
     
     @objc private func openSearch() {
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.activateApplication()
         MainWindow.shared.show(.history)
     }
 
     @objc private func openWordBook() {
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.activateApplication()
         MainWindow.shared.showTools(.book)
     }
 
     @objc private func openWordLookup() {
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.activateApplication()
         MainWindow.shared.showTools(.lookup)
     }
 
     @objc private func openPasswordGenerator() {
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.activateApplication()
         MainWindow.shared.showTools(.utilities)
     }
 

@@ -173,6 +173,10 @@ class OverlayView: NSView {
         redactionRecognition.cancel()
         translationRecognition.cancel()
         isTranslating = false
+        if overlayStatusMessage != nil {
+            overlayStatusMessage = nil
+            needsDisplay = true
+        }
         (toolHandlers[.marker] as? MarkerToolHandler)?.reset()
         (toolHandlers[.pixelate] as? PixelateToolHandler)?.reset()
     }
@@ -710,8 +714,9 @@ class OverlayView: NSView {
     var annotationResizeHandleRects: [(ResizeHandle, NSRect)] = []
     var multiSelectDeleteButtonRect: NSRect = .zero  // consolidated delete for multi-selection
 
-    // Overlay error message
+    // Overlay error and in-progress status messages
     var overlayErrorMessage: String? = nil
+    var overlayStatusMessage: String? = nil
 
     // Instant tooltip for hovered toolbar button
     var hoveredTooltip: String?
@@ -2214,25 +2219,30 @@ class OverlayView: NSView {
             }
         }
 
-        // Overlay error message
-        if let errorMsg = overlayErrorMessage {
+        // Overlay error or in-progress status message
+        if let bannerMsg = overlayErrorMessage ?? overlayStatusMessage {
+            let isError = overlayErrorMessage != nil
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 13, weight: .medium),
                 .foregroundColor: NSColor.white,
             ]
-            let str = errorMsg as NSString
+            let str = bannerMsg as NSString
             let strSize = str.size(withAttributes: attrs)
             let padding: CGFloat = 12
-            let msgW = strSize.width + padding * 2
-            let msgH = strSize.height + padding
-            let msgX = bounds.midX - msgW / 2
-            let msgY = bounds.maxY - msgH - 40
-            let msgRect = NSRect(x: msgX, y: msgY, width: msgW, height: msgH)
-            NSColor(red: 0.8, green: 0.2, blue: 0.2, alpha: 0.9).setFill()
-            NSBezierPath(roundedRect: msgRect, xRadius: 8, yRadius: 8).fill()
-            str.draw(
-                at: NSPoint(x: msgRect.minX + padding, y: msgRect.minY + padding / 2),
-                withAttributes: attrs)
+            let msgRect = NSRect(
+                x: bounds.midX - (strSize.width + padding * 2) / 2,
+                y: bounds.maxY - (strSize.height + padding) - 40,
+                width: strSize.width + padding * 2,
+                height: strSize.height + padding)
+            let pillPath = NSBezierPath(roundedRect: msgRect, xRadius: 8, yRadius: 8)
+            (isError ? NSColor(red: 0.8, green: 0.2, blue: 0.2, alpha: 0.9) : NSColor(white: 0.1, alpha: 0.86)).setFill()
+            pillPath.fill()
+            if !isError {
+                NSColor.white.withAlphaComponent(0.18).setStroke()
+                pillPath.lineWidth = 1
+                pillPath.stroke()
+            }
+            str.draw(at: NSPoint(x: msgRect.minX + padding, y: msgRect.minY + padding / 2), withAttributes: attrs)
         }
 
         // Instant tooltip for hovered toolbar button

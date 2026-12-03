@@ -219,6 +219,10 @@ class SyncManager with WidgetsBindingObserver {
   static const Duration _minReconnectInterval = Duration(seconds: 2);
   static const int _syncTickBusyMs = 30000;
   static const int _syncTickIdleMs = 90000;
+  static const Duration _syncTickDialMaxBackoff = Duration(minutes: 10);
+  static const Duration _connectivityDebounce = Duration(milliseconds: 800);
+  static const int _maxStaleRetries = 8;
+  static const Duration _maxStaleRetryInterval = Duration(minutes: 30);
 
   // Auto-rediscovers a peer whose cached endpoint died (e.g. the Mac's DHCP
   // address changed): after this many consecutive authorized dial failures,
@@ -278,6 +282,10 @@ class SyncManager with WidgetsBindingObserver {
   final Map<String, Timer> _reconnectTimers = {};
   final Map<String, DateTime> _lastDialAt = {};
   final Map<String, Set<String>> _inFlightHashes = {};
+  final Map<String, ({int failures, DateTime nextAllowedAt})>
+  _syncTickDialBackoff = {};
+  final Map<String, ({int count, DateTime lastAt})> _staleRetryState = {};
+  Timer? _connectivityDebounceTimer;
   final Map<String, DateTime> _lastReconnectAttempt = {};
 
   Timer? _scanDebounceTimer;
@@ -615,15 +623,31 @@ class SyncManager with WidgetsBindingObserver {
     }
     var busy = false;
     var needDiscovery = false;
+    final now = DateTime.now();
     final authorized = authorizedPeerIds;
     for (final id in authorized) {
       if (_sessions.containsKey(id)) {
+        _syncTickDialBackoff.remove(id);
         final pending = await PendingSyncRepository.instance.pendingHashes(id);
         if (pending.isNotEmpty || (_inFlightHashes[id]?.isNotEmpty ?? false)) {
           busy = true;
         }
         unawaited(_flushPending(id));
       } else {
+        final backoff = _syncTickDialBackoff[id];
+        if (backoff != null && now.isBefore(backoff.nextAllowedAt)) {
+          // Offline peer is still in exponential backoff; do not spin in 30s busy mode.
+          continue;
+        }
+        final failures = (backoff?.failures ?? 0) + 1;
+        final delaySec = (30 * (1 << (failures - 1).clamp(0, 5))).clamp(
+          30,
+          _syncTickDialMaxBackoff.inSeconds,
+        );
+        _syncTickDialBackoff[id] = (
+          failures: failures,
+          nextAllowedAt: now.add(Duration(seconds: delaySec)),
+        );
         busy = true;
         needDiscovery = true;
         final cached = _discoveredPeers[id];
@@ -635,7 +659,6 @@ class SyncManager with WidgetsBindingObserver {
       }
     }
     if (needDiscovery) {
-      final now = DateTime.now();
       final last = _lastSyncTickDiscovery;
       if (last == null || now.difference(last) >= _syncTickDiscoveryMinGap) {
         _lastSyncTickDiscovery = now;
@@ -857,6 +880,10 @@ class SyncManager with WidgetsBindingObserver {
     _handshakeSockets.clear();
     _connectivitySub?.cancel();
     _connectivitySub = null;
+    _connectivityDebounceTimer?.cancel();
+    _connectivityDebounceTimer = null;
+    _syncTickDialBackoff.clear();
+    _staleRetryState.clear();
     _networkProbeTimer?.cancel();
     _networkProbeTimer = null;
     _scanDebounceTimer?.cancel();

@@ -74,11 +74,16 @@ extension SyncManager {
     @discardableResult func deliver(data: Data, type: String, peerId: String, hash: String?, reliable: Bool, dialReason: String = "deliver") -> Bool {
         appLog("deliver type=\(type) peer=\(peerId.prefix(8)) session=\(sessions[peerId] != nil)")
         if let session = sessions[peerId], sendSessionFrame(session.fd, data) {
+            // Mark in-flight immediately so a subsequent enqueuePending + onDrained
+            // flushPending does not send the same frame a second time before ACK arrives.
+            if reliable, isQueueableSyncType(type), let hash, !hash.isEmpty {
+                inFlightHashes[peerId, default: []].insert(hash)
+            }
             diagnostics.noteSent(peerId: peerId)
             return true
         }
         if reliable { enqueuePending(data: data, type: type, peerId: peerId, hash: hash) }
-        relayClient?.refreshPeers()
+        relayClient?.refreshPeers(userInitiated: false)
         let reason = (type == SyncType.historyDirect) ? "direct" : dialReason
         if let peer = peerSnapshot(peerId) {
             if peer.host.hasPrefix("relay:") {
@@ -152,6 +157,7 @@ extension SyncManager {
             appLog("ACK from \(remotePeerId.prefix(8)) cleared pending for hash \(hash.prefix(8))")
         }
         inFlightHashes[remotePeerId]?.remove(hash)
+        staleRetryState.removeValue(forKey: "\(remotePeerId)|\(hash)")
         diagnostics.noteAck(peerId: remotePeerId)
     }
 
@@ -188,10 +194,24 @@ extension SyncManager {
     }
 
     func retryStalePendingHistory(for peerId: String) {
+        guard PendingSyncRepository.shared.hasPending(forPeer: peerId, ttl: Self.pendingQueueTTL) else { return }
         let due = PendingSyncRepository.shared.fetchDue(forPeer: peerId, ttl: Self.pendingQueueTTL, includeData: false)
-        let cutoff = Date().addingTimeInterval(-Self.pendingAckRetryAge)
-        let stale = due.filter {
-            ($0.type == SyncType.history || $0.type == SyncType.historyDirect) && $0.enqueueAt <= cutoff
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-Self.pendingAckRetryAge)
+        var stale: [PendingSyncRepository.PendingFrame] = []
+        for frame in due {
+            guard (frame.type == SyncType.history || frame.type == SyncType.historyDirect),
+                  frame.enqueueAt <= cutoff else { continue }
+            let key = "\(peerId)|\(frame.hash)"
+            if let prev = staleRetryState[key] {
+                if prev.count >= Self.maxStaleRetries { continue }
+                let backoff = min(Self.pendingAckRetryAge * pow(2.0, Double(prev.count)), Self.maxStaleRetryInterval)
+                if now.timeIntervalSince(prev.lastAt) < backoff { continue }
+                staleRetryState[key] = (count: prev.count + 1, lastAt: now)
+            } else {
+                staleRetryState[key] = (count: 1, lastAt: now)
+            }
+            stale.append(frame)
         }
         guard !stale.isEmpty else { return }
         for frame in stale { inFlightHashes[peerId]?.remove(frame.hash) }

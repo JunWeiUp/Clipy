@@ -45,7 +45,8 @@ class ClipySyncForegroundService : Service() {
         /** Fallback / busy interval when Dart does not return a delay. */
         private const val SYNC_TICK_BUSY_MS = 30_000L
         private const val SYNC_TICK_IDLE_MS = 90_000L
-        private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
+        /** Bounded wake lock held only across an active tick/busy window so the CPU can Doze when idle. */
+        private const val WAKE_LOCK_TIMEOUT_MS = 30_000L
         /**
          * Hard ceiling for one tick to complete. If the Dart `syncTick` Future
          * never completes (e.g. an awaited MethodChannel call hangs inside
@@ -176,6 +177,10 @@ class ClipySyncForegroundService : Service() {
                         val delay = when (result) {
                             is Number -> result.toLong()
                             else -> SYNC_TICK_BUSY_MS
+                        }
+                        if (delay >= SYNC_TICK_IDLE_MS) {
+                            // Idle: release the partial wake lock so the device can sleep between ticks.
+                            releaseWakeLock()
                         }
                         scheduleNextTick(delay)
                     }

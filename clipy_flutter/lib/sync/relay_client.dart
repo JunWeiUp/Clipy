@@ -36,7 +36,7 @@ class SyncRelayClient {
   });
   final String url, token, id, name;
   final int port;
-  final List<String> addresses;
+  List<String> addresses;
   final bool Function(String) hasSession;
   final Future<void> Function(String, String, int) tryLan;
   final void Function(String, Socket) onSocket;
@@ -61,6 +61,8 @@ class SyncRelayClient {
   final _openAttempts = <String, int>{};
   final _metadata = <String, Map<String, dynamic>>{};
   final _onlineDevices = <String>{};
+  final _lastAnnouncedAt = <String, DateTime>{};
+  static const Duration _presenceReannounceInterval = Duration(minutes: 5);
   bool _presenceKnown = false;
   Set<String> get onlineDevices => Set.unmodifiable(_onlineDevices);
   Map<String, String> get peerNames => Map.unmodifiable({
@@ -122,6 +124,12 @@ class SyncRelayClient {
   }
 
   void start() => unawaited(_run());
+
+  void updateAddresses(List<String> next) {
+    addresses = List<String>.of(next);
+    _lastAnnouncedAt.clear();
+  }
+
   void networkChanged() {
     if (_stopped) return;
     _retry = 1;
@@ -135,9 +143,35 @@ class SyncRelayClient {
     }
   }
 
-  void refreshPeers() {
+  /// Close the current relay transport and let `_run`/`_runV2` reconnect using
+  /// exponential backoff (1s -> 30s) rather than immediate zero-delay churn.
+  void _reconnectWithBackoff() {
+    if (_stopped || !_running) return;
+    _restartRequested = false;
+    unawaited(_client?.close());
+    unawaited(_v2Pipe?.close());
+  }
+
+  bool _shouldAnnounce(String peer, {bool force = false}) {
+    final now = DateTime.now();
+    if (!force) {
+      final last = _lastAnnouncedAt[peer];
+      if (last != null && now.difference(last) < _presenceReannounceInterval) {
+        return false;
+      }
+    }
+    _lastAnnouncedAt[peer] = now;
+    return true;
+  }
+
+  void refreshPeers({bool userInitiated = true}) {
     if (_stopped) return;
     if (!_running) {
+      if (!userInitiated &&
+          (state == RelayConnectionState.accessDenied ||
+              (_timer?.isActive ?? false))) {
+        return;
+      }
       _refreshRequested = true;
       _timer?.cancel();
       unawaited(_run());
@@ -204,8 +238,13 @@ class SyncRelayClient {
     }
   }
 
-  Future<void> _announce(cr.RelayClient client, String peer) async {
+  Future<void> _announce(
+    cr.RelayClient client,
+    String peer, {
+    bool force = false,
+  }) async {
     if (!client.identity.trustedPeers.containsKey(peer)) return;
+    if (!_shouldAnnounce(peer, force: force)) return;
     await client.sendOnline(
       peer,
       Uint8List.fromList(
@@ -243,10 +282,11 @@ class SyncRelayClient {
         const Duration(seconds: 3),
       )) {
         if (_stopped || !identical(_client, client)) return;
-        await _announce(client, (raw as Map)['device'] as String);
+        final peer = (raw as Map)['device'] as String;
+        await _announce(client, peer, force: !_metadata.containsKey(peer));
       }
     } on TimeoutException {
-      if (!_stopped && identical(_client, client)) networkChanged();
+      if (!_stopped && identical(_client, client)) _reconnectWithBackoff();
     } finally {
       if (identical(_refreshingClient, client)) _refreshingClient = null;
     }
@@ -510,11 +550,16 @@ class SyncRelayClient {
     }
   }
 
-  Future<void> _announceV2(cr.RelayV2Pipe pipe, String peer) async {
+  Future<void> _announceV2(
+    cr.RelayV2Pipe pipe,
+    String peer, {
+    bool force = false,
+  }) async {
     if (peer == pipe.identity.device ||
         !pipe.identity.trustedPeers.containsKey(peer)) {
       return;
     }
+    if (!_shouldAnnounce(peer, force: force)) return;
     await pipe.sendMessage(
       peer,
       'clipy.presence',
@@ -538,6 +583,10 @@ class SyncRelayClient {
   ) async {
     final online = peers.toSet();
     online.add(pipe.identity.device);
+    var changed =
+        !_presenceKnown ||
+        _onlineDevices.length != online.length ||
+        !_onlineDevices.containsAll(online);
     _onlineDevices
       ..clear()
       ..addAll(online);
@@ -545,18 +594,21 @@ class SyncRelayClient {
     for (final existing in _metadata.keys.toList()) {
       if (!online.contains(existing)) {
         _metadata.remove(existing);
+        _lastAnnouncedAt.remove(existing);
         _tunnels.remove(existing)?.close();
+        changed = true;
       }
     }
-    _notifyPresence();
+    if (changed) _notifyPresence();
     for (final peer in peers) {
       if (_stopped || !identical(_v2Pipe, pipe)) return;
       if (peer == pipe.identity.device ||
           !pipe.identity.trustedPeers.containsKey(peer)) {
         continue;
       }
-      if (!_metadata.containsKey(peer)) onPeerAvailable?.call();
-      await _announceV2(pipe, peer);
+      final isNew = !_metadata.containsKey(peer);
+      if (isNew) onPeerAvailable?.call();
+      await _announceV2(pipe, peer, force: isNew);
     }
   }
 
@@ -576,7 +628,7 @@ class SyncRelayClient {
       if (_stopped || !identical(_v2Pipe, pipe)) return;
       await _reconcilePresenceV2(pipe, peers);
     } on TimeoutException {
-      if (!_stopped && identical(_v2Pipe, pipe)) networkChanged();
+      if (!_stopped && identical(_v2Pipe, pipe)) _reconnectWithBackoff();
     } finally {
       if (identical(_refreshingV2, pipe)) _refreshingV2 = null;
     }
@@ -697,7 +749,13 @@ class SyncRelayClient {
             _presenceKnown = true;
             _notifyPresence();
             if (first) {
-              unawaited(_announceV2(active, peer).catchError((Object _) {}));
+              unawaited(
+                _announceV2(
+                  active,
+                  peer,
+                  force: true,
+                ).catchError((Object _) {}),
+              );
             }
             if (id.compareTo(lanPeer) < 0) unawaited(_openV2(peer, info));
             break;
@@ -740,6 +798,7 @@ class SyncRelayClient {
       _v2Pipe = null;
       _metadata.clear();
       _onlineDevices.clear();
+      _lastAnnouncedAt.clear();
       _presenceKnown = false;
       for (final t in _tunnels.values.toList()) {
         t.close();

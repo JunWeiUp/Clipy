@@ -94,7 +94,7 @@ final class SnippetEditorViewModel: ObservableObject {
         alert.addButton(withTitle: L10n.t(.delete))
         alert.addButton(withTitle: L10n.t(.cancel))
         alert.alertStyle = .warning
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard AppWindowPresentation.runModal(alert) == .alertFirstButtonReturn else { return }
         SnippetManager.shared.deleteFolder(id: id)
         selectFolder(SnippetManager.shared.folders.first?.id)
         reloadSidebar()
@@ -148,7 +148,7 @@ final class SnippetEditorViewModel: ObservableObject {
             alert.addButton(withTitle: L10n.t(.delete))
             alert.addButton(withTitle: L10n.t(.cancel))
             alert.alertStyle = .warning
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            guard AppWindowPresentation.runModal(alert) == .alertFirstButtonReturn else { return }
             SnippetManager.shared.deleteFolder(id: folderId)
             selectFolder(SnippetManager.shared.folders.first?.id)
         case .snippet(let snippetId):
@@ -191,7 +191,7 @@ final class SnippetEditorViewModel: ObservableObject {
                 let alert = NSAlert()
                 alert.messageText = L10n.t(.importFailed)
                 alert.informativeText = error.localizedDescription
-                alert.runModal()
+                AppWindowPresentation.runModal(alert)
             }
         }
     }
@@ -211,7 +211,7 @@ final class SnippetEditorViewModel: ObservableObject {
                 let alert = NSAlert()
                 alert.messageText = L10n.t(.exportFailed)
                 alert.informativeText = error.localizedDescription
-                alert.runModal()
+                AppWindowPresentation.runModal(alert)
             }
         }
     }

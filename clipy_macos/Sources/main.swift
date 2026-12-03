@@ -198,7 +198,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openPreferencesFromMenu() {
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.activateApplication()
         MainWindow.shared.showSettings()
     }
 

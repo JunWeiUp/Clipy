@@ -240,7 +240,7 @@ final class MainWindow {
 
     func show(_ section: MainWindowSection? = nil) {
         if let section { select(section) }
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.activateApplication()
         session.present(
             create: { [self] in
                 let created = HostingWindow(

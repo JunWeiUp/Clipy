@@ -45,6 +45,7 @@ extension SyncManager {
                     prepared = try FolderTransferArchive.prepare(url, maxBytes: Self.fileMaxBytes)
                 }
                 let ok = self.sendFileToPeerSync(at: prepared?.url ?? url, peerId: targetId, folderName: prepared?.folderName)
+                if ok { self.recordLastSentDevice(peerId: targetId) }
                 DispatchQueue.main.async { completion?(ok, nil) }
             } catch {
                 appLog("Folder preparation failed: \(error)", level: .warning)

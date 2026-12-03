@@ -108,7 +108,7 @@ extension SyncReliabilityMethods on SyncManager {
     if (_isQueueable(type)) {
       await _enqueuePending(data, type, peerId, hash);
     }
-    _relay?.refreshPeers();
+    _relay?.refreshPeers(userInitiated: false);
     final reason = type == SyncType.historyDirect ? 'direct' : dialReason;
     final peer = _discoveredPeers[peerId];
     if (peer != null) {
@@ -343,32 +343,53 @@ extension SyncReliabilityMethods on SyncManager {
       );
     }
     _inFlightHashes[from]?.remove(hash);
+    _staleRetryState.remove('$from|$hash');
     diagnostics.noteAck(from);
     unawaited(PendingSyncRepository.instance.remove(peerId: from, hash: hash));
     unawaited(PendingTextSyncRepository.instance.removeByHash(hash));
   }
 
-  /// Clear in-flight marks for history frames with no ACK ≥45s, then re-flush.
+  /// Clear in-flight marks for history frames with no ACK ≥45s, then re-flush
+  /// with exponential backoff and a bounded retry cap.
   Future<void> _retryStalePendingHistory(String peerId) async {
+    if (!await PendingSyncRepository.instance.hasPending(peerId)) return;
     final due = await PendingSyncRepository.instance.fetchDue(
       peerId: peerId,
       ttl: SyncManager._pendingTtl,
     );
-    final cutoff = DateTime.now().subtract(SyncManager._pendingAckRetryAge);
-    final stale = due
-        .where(
-          (f) =>
-              (f.type == SyncType.history ||
-                  f.type == SyncType.historyDirect) &&
-              !f.enqueueAt.isAfter(cutoff),
-        )
-        .toList();
-    if (stale.isEmpty) return;
-    for (final frame in stale) {
-      _inFlightHashes[peerId]?.remove(frame.hash);
+    final now = DateTime.now();
+    final cutoff = now.subtract(SyncManager._pendingAckRetryAge);
+    final staleHashes = <String>[];
+    for (final frame in due) {
+      if ((frame.type != SyncType.history &&
+              frame.type != SyncType.historyDirect) ||
+          frame.enqueueAt.isAfter(cutoff)) {
+        continue;
+      }
+      final key = '$peerId|${frame.hash}';
+      final prev = _staleRetryState[key];
+      if (prev != null) {
+        if (prev.count >= SyncManager._maxStaleRetries) continue;
+        final backoffSec =
+            (SyncManager._pendingAckRetryAge.inSeconds *
+                    (1 << prev.count.clamp(0, 6)))
+                .clamp(
+                  SyncManager._pendingAckRetryAge.inSeconds,
+                  SyncManager._maxStaleRetryInterval.inSeconds,
+                );
+        if (now.difference(prev.lastAt).inSeconds < backoffSec) continue;
+        _staleRetryState[key] = (count: prev.count + 1, lastAt: now);
+      } else {
+        _staleRetryState[key] = (count: 1, lastAt: now);
+      }
+      staleHashes.add(frame.hash);
+    }
+    if (staleHashes.isEmpty) return;
+    for (final hash in staleHashes) {
+      _inFlightHashes[peerId]?.remove(hash);
     }
     appLog(
-      'sync.pending Retrying ${stale.length} stale pending history frame(s) to '
+      'sync.pending Retrying ${staleHashes.length} stale pending history frame(s) to '
       '${peerId.substring(0, peerId.length.clamp(0, 8))} '
       '(no ACK ≥${SyncManager._pendingAckRetryAge.inSeconds}s)',
     );

@@ -401,6 +401,7 @@ enum ScreenshotLocalization {
         "Recording now": "正在录制",
         "End": "结束",
         "Recognize Text": "识别文字",
+        "Recognizing text...": "正在识别文字...",
         "Record Video": "录屏",
         "Edit Window": "编辑窗口",
         "Clicks": "点击",

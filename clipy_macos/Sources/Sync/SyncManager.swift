@@ -38,6 +38,8 @@ final class SyncManager: NSObject {
     static let pendingQueueMax = 500
     static let pendingQueueTTL: TimeInterval = 24 * 60 * 60
     static let pendingAckRetryAge: TimeInterval = 120
+    static let maxStaleRetries = 8
+    static let maxStaleRetryInterval: TimeInterval = 30 * 60
     static let endpointCacheKey = "clipy.peerEndpoints.v2"
     static let endpointCacheTTL: TimeInterval = 86400
     static let maxReconnectBackoff: TimeInterval = 30
@@ -124,6 +126,7 @@ final class SyncManager: NSObject {
     var listenerRequestedPort: UInt16?
     var acceptingClients: [Int32: (host: String, buffer: Data, source: DispatchSourceRead)] = [:]
     var inFlightHashes: [String: Set<String>] = [:]
+    var staleRetryState: [String: (count: Int, lastAt: Date)] = [:]
     var lastHistoryFetchResponse: [String: Date] = [:]
     var pingTimer: DispatchSourceTimer?
     var pathMonitor: NWPathMonitor?
@@ -197,7 +200,8 @@ final class SyncManager: NSObject {
             self.startPathMonitoring()
             if PreferencesManager.shared.isSyncEnabled {
                 // Authorized cache dial only — full /24 scan is user refresh.
-                self.loadEndpointCache()
+                // runDiscovery already dials cached + manual authorized peers, so avoid
+                // calling loadEndpointCache() immediately before it (which doubled dials).
                 self.scheduleDiscovery(immediate: true, scanFullSubnet: false)
             }
         }
@@ -216,6 +220,7 @@ final class SyncManager: NSObject {
             self.pendingDiscoveryWork?.cancel(); self.pendingDiscoveryWork = nil
             self.pendingReconnects.values.forEach { $0.cancel() }
             self.pendingReconnects.removeAll(); self.reconnectBackoffs.removeAll()
+            self.staleRetryState.removeAll()
             for id in Array(self.sessions.keys) { self.closeSession(peerId: id, scheduleReconnect: false, reason: "stop") }
             for (fd, client) in self.acceptingClients { client.source.cancel(); Darwin.close(fd) }
             self.acceptingClients.removeAll()
@@ -287,6 +292,7 @@ final class SyncManager: NSObject {
             let last = lastAutoRediscoverAt
             if last == nil || Date().timeIntervalSince(last!) >= Self.autoRediscoverCooldown {
                 lastAutoRediscoverAt = Date()
+                authorizedDialFailStreak = 0
                 shouldScan = true
             }
         }
@@ -359,8 +365,24 @@ final class SyncManager: NSObject {
             to: targetId,
             reliable: true,
             dialReason: "direct",
-            completion: completion
+            completion: { [weak self] ok in
+                if ok { self?.recordLastSentDevice(peerId: targetId) }
+                completion?(ok)
+            }
         )
+    }
+
+    func recordLastSentDevice(peerId targetId: String) {
+        guard !targetId.isEmpty else { return }
+        let liveName = availableDeviceEntries.first(where: { $0.peerId == targetId })?.displayName
+        DispatchQueue.main.async {
+            let existing = PreferencesManager.shared.lastSentDevice
+            let fallbackName = (existing?.peerId == targetId ? existing?.displayName : nil) ?? targetId
+            PreferencesManager.shared.lastSentDevice = LastSentDevice(
+                peerId: targetId,
+                displayName: liveName ?? fallbackName
+            )
+        }
     }
 
     func sendText(_ content: String, hash: String, toDevice targetName: String) {
@@ -516,7 +538,6 @@ final class SyncManager: NSObject {
                 appLog("Network path changed; probing sessions and reconnecting relay")
                 self.probeNetworkSessions(trigger: "pathChanged")
                 self.restartRelayConfiguration()
-                self.loadEndpointCache()
                 self.scheduleDiscovery(immediate: true, scanFullSubnet: false)
             }
         }

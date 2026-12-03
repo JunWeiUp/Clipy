@@ -13,7 +13,7 @@ enum WordGlobalHotKeyManager {
         }
         return HotKeyManager.shared.register(keyCode: combo.keyCode, modifiers: combo.modifierFlags, id: hotKeyID) {
             DispatchQueue.main.async {
-                NSApp.activate(ignoringOtherApps: true)
+                AppWindowPresentation.activateApplication()
                 MainWindow.shared.showTools(.lookup)
             }
         }

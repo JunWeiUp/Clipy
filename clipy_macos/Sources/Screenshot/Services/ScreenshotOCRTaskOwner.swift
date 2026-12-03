@@ -7,6 +7,11 @@ final class ScreenshotOCRTaskOwner {
     var task: OCRTask?
     private(set) var generation: UInt = 0
 
+    var isRunning: Bool {
+        guard let task else { return false }
+        return !task.isCancelled
+    }
+
     @discardableResult
     func begin() -> UInt {
         cancel()

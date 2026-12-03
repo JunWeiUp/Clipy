@@ -65,11 +65,11 @@ class DetachedEditorWindowController: NSObject, NSWindowDelegate {
         controller.initialEditState = editState
         // Only warn about unsaved capture if the image came from a live capture (not a file on disk)
         controller.screenshotNeverOutput = fromCapture && historyEntryID == nil
-        controller.show(image: image, tool: tool, color: color, strokeWidth: strokeWidth, annotations: annotations)
-        activeControllers.append(controller)
-        if activeControllers.count == 1 {
+        if activeControllers.isEmpty {
             NSApp.setActivationPolicy(.regular)
         }
+        controller.show(image: image, tool: tool, color: color, strokeWidth: strokeWidth, annotations: annotations)
+        activeControllers.append(controller)
     }
 
     private func show(image: NSImage, tool: AnnotationTool?, color: NSColor?, strokeWidth: CGFloat?, annotations: [Annotation]) {
@@ -219,9 +219,8 @@ class DetachedEditorWindowController: NSObject, NSWindowDelegate {
         captureCleanBaseline(view)
 
         win.contentView = container
-        win.makeKeyAndOrderFront(nil)
+        AppWindowPresentation.bringToFront(win)
         win.makeFirstResponder(view)
-        NSApp.activate(ignoringOtherApps: true)
 
         // Fit-to-window for large images: compute the magnification that makes
         // the image just fit the visible scroll viewport, capped at 1.0 so we
@@ -474,16 +473,24 @@ extension DetachedEditorWindowController: OverlayViewDelegate {
 
     func overlayViewDidRequestOCR() {
         guard let view = overlayView else { return }
+        if view.scanRecognition.isRunning {
+            appLog("Editor OCR: ignored repeat request while recognition is in progress", level: .info)
+            return
+        }
         let generation = view.scanRecognition.begin()
         guard let image = view.captureSelectedRegion(),
               let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            appLog("Editor OCR: failed to prepare selection image", level: .warning)
             view.showOverlayError("Failed to process image")
             return
         }
+        view.setOverlayStatus(L("Recognizing text..."))
         view.scanRecognition.task = VisionOCR.performTextAndQRCodeRecognition(cgImage: cgImage) { [weak self, weak view] result in
             guard let self, let view, view.scanRecognition.isCurrent(generation) else { return }
             view.scanRecognition.finish(generation)
+            view.setOverlayStatus(nil)
             if let error = result.error {
+                appLog("Editor OCR: failed (\(error.localizedDescription))", level: .warning)
                 view.showOverlayError("OCR failed: \(error.localizedDescription)")
                 return
             }
@@ -627,7 +634,7 @@ extension DetachedEditorWindowController: OverlayViewDelegate {
         ScreenCaptureManager.captureAllScreens { [weak self] captures in
             guard let self = self else { return }
             guard !captures.isEmpty else {
-                editorWindow.makeKeyAndOrderFront(nil)
+                AppWindowPresentation.bringToFront(editorWindow)
                 return
             }
 
@@ -638,13 +645,16 @@ extension DetachedEditorWindowController: OverlayViewDelegate {
                 self.addCaptureHandler = nil
             }
             handler.onCancel = { [weak self] in
-                self?.window?.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
+                if let window = self?.window {
+                    AppWindowPresentation.bringToFront(window)
+                } else {
+                    AppWindowPresentation.activateApplication()
+                }
                 self?.addCaptureHandler = nil
             }
             self.addCaptureHandler = handler
 
-            NSApp.activate(ignoringOtherApps: true)
+            AppWindowPresentation.activateApplication()
             for capture in captures {
                 let controller = OverlayWindowController(capture: capture)
                 controller.overlayDelegate = handler
@@ -665,8 +675,11 @@ extension DetachedEditorWindowController: OverlayViewDelegate {
             topBar?.updateSizeLabel(width: cg.width, height: cg.height)
         }
 
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if let window {
+            AppWindowPresentation.bringToFront(window)
+        } else {
+            AppWindowPresentation.activateApplication()
+        }
         window?.makeFirstResponder(view)
     }
 

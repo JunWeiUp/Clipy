@@ -84,8 +84,7 @@ struct ExcludedAppsEditor: View {
     panel.allowedContentTypes = [.application]
     panel.allowsMultipleSelection = true
     panel.canChooseDirectories = false
-    NSApp.activate(ignoringOtherApps: true)
-    guard panel.runModal() == .OK else { return }
+    guard AppWindowPresentation.runModal(panel) == .OK else { return }
     for url in panel.urls {
       if let id = Bundle(url: url)?.bundleIdentifier { add(id) }
     }

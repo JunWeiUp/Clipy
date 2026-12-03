@@ -28,7 +28,7 @@ class OCRResultController: NSObject {
         super.init()
         // All OCR entry points copy recognized text before presenting the result.
         // Empty recognition must leave the existing clipboard untouched.
-        if !text.isEmpty {
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
         }
@@ -310,8 +310,11 @@ class OCRResultController: NSObject {
     // MARK: - Show / Close
 
     func show() {
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if let window {
+            AppWindowPresentation.bringToFront(window)
+        } else {
+            AppWindowPresentation.activateApplication()
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self = self, let tv = self.textView else { return }
             self.window?.makeFirstResponder(tv)

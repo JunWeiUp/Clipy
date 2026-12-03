@@ -63,6 +63,7 @@ final class HostingWindow<Content: View>: EscapeClosingWindow, NSWindowDelegate,
         }
         hasShadow = true
         isMovableByWindowBackground = false
+        collectionBehavior.insert(.moveToActiveSpace)
         center()
 
         let root = content()
@@ -101,8 +102,7 @@ final class HostingWindow<Content: View>: EscapeClosingWindow, NSWindowDelegate,
 
     func show() {
         let wasVisible = isVisible
-        makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.bringToFront(self)
 
         // 极轻克制的窗口淡入：仅 transform/opacity，遵守系统「减少动态效果」。
         if wasVisible || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {

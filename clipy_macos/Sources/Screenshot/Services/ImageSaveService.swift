@@ -194,16 +194,21 @@ enum ImageSaveService {
         completionHandler: @escaping (NSApplication.ModalResponse) -> Void
     ) {
         if activateApp {
-            NSApp.activate(ignoringOtherApps: true)
+            AppWindowPresentation.activateApplication()
         }
 
         DispatchQueue.main.async {
             if activateApp {
-                NSApp.activate(ignoringOtherApps: true)
+                AppWindowPresentation.activateApplication()
             }
             if let sheetWindow {
+                AppWindowPresentation.bringToFront(sheetWindow)
                 panel.beginSheetModal(for: sheetWindow, completionHandler: completionHandler)
             } else {
+                if !panel.collectionBehavior.contains(.canJoinAllSpaces) {
+                    panel.collectionBehavior.insert(.moveToActiveSpace)
+                }
+                panel.orderFrontRegardless()
                 panel.begin(completionHandler: completionHandler)
             }
         }

@@ -361,10 +361,11 @@ enum AlertPresenter {
     alert.informativeText = message
     alert.alertStyle = .informational
     alert.addButton(withTitle: L10n.t(.ok))
-    if let window = NSApp.keyWindow {
+    if let window = NSApp.keyWindow, window.isVisible {
+      AppWindowPresentation.bringToFront(window)
       alert.beginSheetModal(for: window, completionHandler: nil)
     } else {
-      alert.runModal()
+      AppWindowPresentation.runModal(alert)
     }
   }
 
@@ -374,10 +375,11 @@ enum AlertPresenter {
     alert.informativeText = message
     alert.alertStyle = .warning
     alert.addButton(withTitle: L10n.t(.ok))
-    if let window = NSApp.keyWindow {
+    if let window = NSApp.keyWindow, window.isVisible {
+      AppWindowPresentation.bringToFront(window)
       alert.beginSheetModal(for: window, completionHandler: nil)
     } else {
-      alert.runModal()
+      AppWindowPresentation.runModal(alert)
     }
   }
 
@@ -390,13 +392,14 @@ enum AlertPresenter {
     alert.alertStyle = .warning
     alert.addButton(withTitle: confirmTitle)
     alert.addButton(withTitle: L10n.t(.cancel))
-    if let window = NSApp.keyWindow {
+    if let window = NSApp.keyWindow, window.isVisible {
+      AppWindowPresentation.bringToFront(window)
       alert.beginSheetModal(for: window) { response in
         if response == .alertFirstButtonReturn {
           onConfirm()
         }
       }
-    } else if alert.runModal() == .alertFirstButtonReturn {
+    } else if AppWindowPresentation.runModal(alert) == .alertFirstButtonReturn {
       onConfirm()
     }
   }

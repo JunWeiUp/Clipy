@@ -542,7 +542,7 @@ class FloatingThumbnailController: NSObject, NSDraggingSource, QLPreviewPanelDat
     }
 
     func hideWindow() { window?.orderOut(nil) }
-    func showWindow() { window?.orderFront(nil) }
+    func showWindow() { window?.orderFrontRegardless() }
 
     /// Update the displayed image (e.g. after editor saves new annotations).
     /// `annotationData` is intentionally NOT retained: its `rawImage` is a
@@ -642,7 +642,7 @@ class FloatingThumbnailController: NSObject, NSDraggingSource, QLPreviewPanelDat
         panel.dataSource = self
         panel.delegate = self
         panel.reloadData()
-        panel.makeKeyAndOrderFront(nil)
+        AppWindowPresentation.bringToFront(panel)
     }
 
     @objc private func contextOpenWith(_ sender: NSMenuItem) {

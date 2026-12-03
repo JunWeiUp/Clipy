@@ -232,6 +232,10 @@ struct MenuBarPanelView: View {
                     }
                 }
             }.fixedSize(horizontal: false, vertical: true)
+            quickPasswordRow
+            if let lastDevice = model.lastSentDevice {
+                quickSendToLastDeviceRow(lastDevice)
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     if model.visibleSnippets.isEmpty { empty(.noSnippets, hint: .panelManageSnippets, symbol: "square.on.square") }
@@ -240,6 +244,110 @@ struct MenuBarPanelView: View {
             }
             actionLink(.panelManageSnippets) { model.onAction?(.snippets) }
         }
+    }
+    private var quickPasswordRow: some View {
+        let summary = model.passwordOptions.summary(chinese: PreferencesManager.shared.appLanguage == .zh)
+        return HStack(spacing: 8) {
+            Button { model.onQuickPassword?(.use) } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "key.horizontal")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(AppColor.accent)
+                        .frame(width: 26, height: 26)
+                        .background(AppColor.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.t(.quickRandomPassword))
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                        Text(summary)
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 8)
+                .padding(.leading, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(L10n.format(.quickRandomPasswordHint, summary))
+            .accessibilityLabel(L10n.t(.quickRandomPassword))
+            .accessibilityValue(summary)
+
+            Button { model.onQuickPassword?(.copy) } label: {
+                Text(L10n.t(.panelCopy))
+                    .font(AppFont.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                    .background(Color(nsColor: .textBackgroundColor), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(AppColor.accent)
+            .help(L10n.t(.copyContent))
+
+            Button { model.onAction?(.password) } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(L10n.t(.quickRandomPasswordSettings))
+            .accessibilityLabel(L10n.t(.quickRandomPasswordSettings))
+            .padding(.trailing, 8)
+        }
+        .background(AppColor.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(AppColor.accent.opacity(0.20), lineWidth: 0.5))
+        .contextMenu {
+            Button(L10n.t(.panelUse)) { model.onQuickPassword?(.use) }
+            Button(L10n.t(.copyContent)) { model.onQuickPassword?(.copy) }
+            Divider()
+            Button(L10n.t(.quickRandomPasswordSettings)) { model.onAction?(.password) }
+        }
+    }
+    private func quickSendToLastDeviceRow(_ device: LastSentDevice) -> some View {
+        let subtitle = model.quickSendSummary ?? L10n.t(.quickSendDefaultHint)
+        let title = L10n.format(.quickSendToLastDevice, device.displayName)
+        let green = Color(red: 0.06, green: 0.73, blue: 0.51)
+        return Button { model.onQuickSendToLastDevice?() } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "paperplane.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(green)
+                    .frame(width: 26, height: 26)
+                    .background(green.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(AppFont.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Text(L10n.t(.quickSendDirectBadge))
+                    .font(AppFont.caption)
+                    .foregroundStyle(green)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color(nsColor: .textBackgroundColor), in: Capsule())
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(green.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(green.opacity(0.24), lineWidth: 0.5))
+        .help(subtitle)
+        .accessibilityLabel(title)
+        .accessibilityValue(subtitle)
     }
     private func snippetRow(_ snippet: Snippet) -> some View {
         Button { model.onSnippet?(snippet.id) } label: {

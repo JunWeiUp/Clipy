@@ -386,12 +386,12 @@ extension ScreenshotSessionCoordinator: OverlayWindowControllerDelegate {
         // here just like confirm/cancel/pin do. dismiss() is idempotent.
         tearDownOverlays(refocusPreviousApp: true)
 
-        guard !text.isEmpty || !result.qrCodes.isEmpty else {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty && result.qrCodes.isEmpty {
             appLog("Screenshot OCR: no text or QR code found", level: .info)
-            return
         }
         ocrResultController?.close()
-        let controller = OCRResultController(text: text, image: image, qrCodes: result.qrCodes)
+        let controller = OCRResultController(text: trimmed.isEmpty ? "" : text, image: image, qrCodes: result.qrCodes)
         controller.onClose = { [weak self] in self?.ocrResultController = nil }
         ocrResultController = controller
         controller.show()

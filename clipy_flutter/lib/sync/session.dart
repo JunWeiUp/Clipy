@@ -125,13 +125,16 @@ extension SyncSessionMethods on SyncManager {
         peerId ?? (reason == 'scan' ? null : _resolvePeerId(host, peerPort));
     if (!_allowsProactiveDial(reason, resolved)) return;
 
-    final key = '$host:$peerPort';
+    // Keep separate dedup buckets for scan vs. non-scan dials so concurrent
+    // cache/syncTick/direct dials to the same endpoint are deduplicated without
+    // suppressing an explicit user scan.
+    final bucket = reason == 'scan' ? 'scan' : 'dial';
+    final key = '$bucket:$host:$peerPort';
     final now = DateTime.now();
     final last = _lastDialAt[key];
     if (last != null &&
         now.difference(last) < SyncManager._dialDedupTtl &&
-        reason == 'scan' &&
-        !bypassScanCooldown) {
+        (reason != 'scan' || !bypassScanCooldown)) {
       return;
     }
     _lastDialAt[key] = now;
@@ -636,7 +639,7 @@ extension SyncSessionMethods on SyncManager {
       console: true,
     );
     if (!scheduleReconnect) return;
-    _relay?.refreshPeers();
+    _relay?.refreshPeers(userInitiated: false);
     // Keepalive-driven close (pong timeout / socket error / frame corruption):
     // only the client role redials, so both sides don't reconnect each other.
     // Data-driven close (deliver write fail) bypasses this — both roles may

@@ -462,7 +462,7 @@ final class NotificationViewModel: ObservableObject {
         panel.title = "Export Notifications"
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "notifications_\(exportTimestamp()).json"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard AppWindowPresentation.runModal(panel) == .OK, let url = panel.url else { return }
 
         // Export always reads the full table so pagination in the list UI
         // cannot silently omit older notifications from the file.
@@ -937,7 +937,7 @@ struct NotificationView: View {
         let ok = alert.addButton(withTitle: button)
         ok.hasDestructiveAction = true
         alert.addButton(withTitle: L10n.t(.cancel))
-        if alert.runModal() == .alertFirstButtonReturn { action() }
+        if AppWindowPresentation.runModal(alert) == .alertFirstButtonReturn { action() }
     }
 
     private func confirmClearLocal() {

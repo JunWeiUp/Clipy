@@ -3,7 +3,7 @@ import Darwin
 import CommonRelay
 
 final class SyncRelayClient: @unchecked Sendable {
-    struct Peer: Decodable { let id: String; let name: String; let addresses: [String]; let port: UInt16 }
+    struct Peer: Decodable, Equatable { let id: String; let name: String; let addresses: [String]; let port: UInt16 }
     struct Access: Decodable {
         let app: String, group: String, device: String, token: String, secret_key: String
         let sync_key: String?
@@ -36,7 +36,15 @@ final class SyncRelayClient: @unchecked Sendable {
     private var generation = 0, backoff: Double = 1
     private var refreshingMembership = false
     private var membershipChecked = false
+    private var authFailed = false
     private var stopped = false
+    private var cachedAccess: Access?
+    private var cachedAccessToken: String?
+    /// Re-announce clipy.presence to already-known online peers at most once per
+    /// interval (new peers and peer.up still announce immediately).
+    static let presenceReannounceInterval: TimeInterval = 5 * 60
+    private var lastAnnouncedAt: [String: Date] = [:]
+    private var lastNotifiedPeers: [String: Peer] = [:]
     /// Liveness: a peers query must answer within `firstProbeTimeout`; one slow answer gets a
     /// second, longer window before the session is declared lost. A single hiccup (relay
     /// under load, proxy, Wi-Fi wake) no longer tears down and rebuilds the whole WebSocket.
@@ -50,9 +58,29 @@ final class SyncRelayClient: @unchecked Sendable {
     private var callbacks: [String: (Int32) -> Void] = [:]
     private var opening = Set<String>()
     private var liveOnlinePeers = Set<String>()
+    private func currentAccess() -> Access? {
+        if cachedAccessToken == token, let cached = cachedAccess { return cached }
+        let parsed = Access.parse(token)
+        cachedAccess = parsed
+        cachedAccessToken = token
+        return parsed
+    }
+    private func notifyPeersIfNeeded(force: Bool = false) {
+        guard force || metadata != lastNotifiedPeers else { return }
+        lastNotifiedPeers = metadata
+        onPeers(Array(metadata.values))
+    }
+    private func shouldAnnounce(_ peer: String, force: Bool = false) -> Bool {
+        let now = Date()
+        if !force, let last = lastAnnouncedAt[peer], now.timeIntervalSince(last) < Self.presenceReannounceInterval {
+            return false
+        }
+        lastAnnouncedAt[peer] = now
+        return true
+    }
     private func publishLivePresence() {
         var online = liveOnlinePeers
-        if let own = Access.parse(token)?.device { online.insert(own) }
+        if let own = currentAccess()?.device { online.insert(own) }
         var names: [String: String] = [:]
         for (relayID, peer) in metadata { names[relayID] = peer.name }
         SyncRelayConnectionState.shared.updatePresence(online: online, names: names, owner: statusOwner)
@@ -73,22 +101,26 @@ final class SyncRelayClient: @unchecked Sendable {
         self.url = url; self.token = token; self.id = id; self.name = name; self.port = port; self.addresses = addresses; self.onPeers = onPeers
     }
     func start() { SyncRelayConnectionState.shared.begin(statusOwner); queue.async { self.connect() } }
-    func refreshPeers() {
+    func refreshPeers(userInitiated: Bool = true) {
         queue.async {
             guard !self.stopped else { return }
             if self.isV2 {
                 guard let pipe = self.v2Pipe else {
+                    if !userInitiated && (self.authFailed || self.retry != nil || self.refreshingMembership) { return }
+                    self.authFailed = false
                     self.retry?.cancel(); self.retry = nil
                     self.connect(); return
                 }
-                self.refreshV2(pipe, self.generation)
+                self.refreshV2(pipe, self.generation, forceNotifyPeers: userInitiated)
                 return
             }
             guard let client = self.client else {
+                if !userInitiated && (self.authFailed || self.retry != nil || self.refreshingMembership) { return }
+                self.authFailed = false
                 self.retry?.cancel(); self.retry = nil
                 self.connect(); return
             }
-            self.refresh(client, self.generation)
+            self.refresh(client, self.generation, forceNotifyPeers: userInitiated)
         }
     }
     private func connect() {
@@ -99,8 +131,8 @@ final class SyncRelayClient: @unchecked Sendable {
             Task { @MainActor [weak self] in
                 do {
                     let value = try await SyncRelayGroups.refreshedConfiguration(raw,url:endpoint,accessPassword:self?.accessPassword)
-                    self?.queue.async { guard let self, !self.stopped else { return };self.refreshingMembership = false;self.membershipChecked = true;self.token = value;self.connect() }
-                } catch { self?.queue.async { guard let self, !self.stopped else { return };self.refreshingMembership = false;self.report(error);self.lost(self.generation, reason: "membership refresh failed: \(error)") } }
+                    self?.queue.async { guard let self, !self.stopped else { return };self.refreshingMembership = false;self.membershipChecked = true;self.token = value;self.cachedAccess = nil;self.cachedAccessToken = nil;self.connect() }
+                } catch { self?.queue.async { guard let self, !self.stopped else { return };self.refreshingMembership = false;let isAuth = SyncRelayGroups.isAuthenticationFailure(error);self.report(error);self.lost(self.generation, reason: "membership refresh failed: \(error)", authFailed: isAuth) } }
             }
             return
         }
@@ -108,7 +140,7 @@ final class SyncRelayClient: @unchecked Sendable {
             connectV2()
             return
         }
-        guard !stopped, let access = Access.parse(token), let identity = try? access.identity() else { return }
+        guard !stopped, let access = currentAccess(), let identity = try? access.identity() else { return }
         generation += 1; let current = generation
         let journal: RelayJournal
         do { journal = try Self.journal.get() }
@@ -128,11 +160,11 @@ final class SyncRelayClient: @unchecked Sendable {
                     timer.setEventHandler { [weak self] in self?.refresh(connection, current) }; self.timer = timer; timer.resume()
                 }
                 for try await event in events { self.queue.async { guard current == self.generation, !self.stopped else { return }; self.handle(event, connection, current) } }
-            } catch { self?.queue.async { guard let self, !self.stopped, current == self.generation else { return }; self.report(error); self.lost(current, reason: "connection: \(error)") } }
+            } catch { self?.queue.async { guard let self, !self.stopped, current == self.generation else { return }; let isAuth = SyncRelayGroups.isAuthenticationFailure(error); self.report(error); self.lost(current, reason: "connection: \(error)", authFailed: isAuth) } }
         }
     }
     private func connectV2() {
-        guard !stopped, let access = Access.parse(token), let identity = try? access.identity() else { return }
+        guard !stopped, let access = currentAccess(), let identity = try? access.identity() else { return }
         generation += 1; let current = generation
         let v2Client: RelayV2Client
         do {
@@ -165,19 +197,21 @@ final class SyncRelayClient: @unchecked Sendable {
             } catch {
                 self?.queue.async {
                     guard let self, !self.stopped, current == self.generation else { return }
+                    let isAuth = SyncRelayGroups.isAuthenticationFailure(error)
                     self.report(error)
-                    self.lost(current, reason: "v2 connection: \(error)")
+                    self.lost(current, reason: "v2 connection: \(error)", authFailed: isAuth)
                 }
             }
         }
     }
-    private func announceV2(_ peer: String, _ pipe: RelayV2Pipe, _ current: Int) {
-        guard let access = Access.parse(token), peer != access.device, access.trusted_peers[peer] != nil else { return }
+    private func announceV2(_ peer: String, _ pipe: RelayV2Pipe, _ current: Int, force: Bool = false) {
+        guard let access = currentAccess(), peer != access.device, access.trusted_peers[peer] != nil else { return }
+        guard shouldAnnounce(peer, force: force) else { return }
         let data = try! JSONSerialization.data(withJSONObject: ["type": "clipy.presence", "peerId": id, "name": name, "port": Int(port), "addresses": Array(addresses.prefix(8))])
         Task { try? await pipe.sendMessage(to: peer, topic: "clipy.presence", plaintext: data) }
     }
-    private func refreshV2(_ pipe: RelayV2Pipe, _ current: Int) {
-        onPeers(Array(metadata.values))
+    private func refreshV2(_ pipe: RelayV2Pipe, _ current: Int, forceNotifyPeers: Bool = false) {
+        if forceNotifyPeers { notifyPeersIfNeeded(force: true) }
         guard refreshGeneration != current else { return }; refreshGeneration = current
         let requestID = UUID(); refreshRequestID = requestID
         queryV2(pipe, current, requestID)
@@ -205,12 +239,13 @@ final class SyncRelayClient: @unchecked Sendable {
     }
     private func reconcilePresenceV2(_ peers: [String], pipe: RelayV2Pipe, current: Int) {
         let online = Set(peers)
-        let access = Access.parse(token)
+        let access = currentAccess()
         let ownDevice = access?.device
         let trusted = access?.trusted_peers
         liveOnlinePeers = online
         for existing in Array(metadata.keys) where !online.contains(existing) {
             metadata.removeValue(forKey: existing)
+            lastAnnouncedAt.removeValue(forKey: existing)
             bridges.removeValue(forKey: existing)?.close()
             callbacks.removeValue(forKey: existing)
             pendingV2.removeValue(forKey: existing)
@@ -218,11 +253,12 @@ final class SyncRelayClient: @unchecked Sendable {
         }
         for peer in peers {
             guard peer != ownDevice, trusted?[peer] != nil else { continue }
-            if metadata[peer] == nil { onPeerAvailable?() }
-            announceV2(peer, pipe, current)
+            let isNew = metadata[peer] == nil
+            if isNew { onPeerAvailable?() }
+            announceV2(peer, pipe, current, force: isNew)
         }
         publishLivePresence()
-        onPeers(Array(metadata.values))
+        notifyPeersIfNeeded()
     }
     private func handleV2(_ event: RelayV2PipeEvent, _ pipe: RelayV2Pipe, _ current: Int) {
         switch event.type {
@@ -250,8 +286,8 @@ final class SyncRelayClient: @unchecked Sendable {
             metadata[peer] = Peer(id: lanID, name: String(name.prefix(100)), addresses: addresses, port: UInt16(port))
             liveOnlinePeers.insert(peer)
             publishLivePresence()
-            if first { announceV2(peer, pipe, current) }
-            onPeers(Array(metadata.values))
+            if first { announceV2(peer, pipe, current, force: true) }
+            notifyPeersIfNeeded()
         case "stream.open":
             guard let peer = event.from else { return }
             let peerLanID = metadata[peer]?.id ?? Self.lanPeerID(relayID: peer, presence: [:]) ?? peer
@@ -281,13 +317,14 @@ final class SyncRelayClient: @unchecked Sendable {
         guard !stopped else { return }
         SyncRelayConnectionState.shared.update(SyncRelayGroups.isAuthenticationFailure(error) ? .authenticationRequired : .unavailable, owner: statusOwner)
     }
-    private func announce(_ peer: String, _ connection: CommonRelay.RelayClient, _ current: Int) {
-        guard Access.parse(token)?.trusted_peers[peer] != nil else { return }
+    private func announce(_ peer: String, _ connection: CommonRelay.RelayClient, _ current: Int, force: Bool = false) {
+        guard currentAccess()?.trusted_peers[peer] != nil else { return }
+        guard shouldAnnounce(peer, force: force) else { return }
         let data = try! JSONSerialization.data(withJSONObject: ["type": "clipy.presence", "peerId": id, "name": name, "port": Int(port), "addresses": Array(addresses.prefix(8))])
         Task { _ = try? await connection.sendOnline(to: peer, data: data) }
     }
-    private func refresh(_ connection: CommonRelay.RelayClient, _ current: Int) {
-        onPeers(Array(metadata.values))
+    private func refresh(_ connection: CommonRelay.RelayClient, _ current: Int, forceNotifyPeers: Bool = false) {
+        if forceNotifyPeers { notifyPeersIfNeeded(force: true) }
         guard refreshGeneration != current else { return }; refreshGeneration = current
         let requestID = UUID(); refreshRequestID = requestID
         query(connection, current, requestID)
@@ -308,7 +345,7 @@ final class SyncRelayClient: @unchecked Sendable {
             guard let self else { return }
             self.queue.async { if self.refreshRequestID == requestID, peers != nil { self.refreshGeneration = nil; self.refreshRequestID = nil } }
             guard let peers else { return }
-            self.queue.async { guard current == self.generation, !self.stopped else { return }; self.liveOnlinePeers = Set(peers.map(\.device)); for peer in peers { self.announce(peer.device, connection, current) }; self.publishLivePresence(); self.onPeers(Array(self.metadata.values)) }
+            self.queue.async { guard current == self.generation, !self.stopped else { return }; self.liveOnlinePeers = Set(peers.map(\.device)); for peer in peers { self.announce(peer.device, connection, current, force: self.metadata[peer.device] == nil) }; self.publishLivePresence(); self.notifyPeersIfNeeded() }
         }
     }
     static func lanPeerID(relayID: String, presence: [String: Any]) -> String? {
@@ -321,15 +358,15 @@ final class SyncRelayClient: @unchecked Sendable {
         if type == "group.changed" {
             if let object = try? JSONSerialization.jsonObject(with:Data(token.utf8)) as? [String:Any], let entry = object["group_entry"] as? [String:Any], let state = try? RelayGroups.unpack(entry), (event["revision"] as? Int ?? 0) > (state["revision"] as? Int ?? 0) { membershipChecked = false;lost(current, reason: "group changed") };return
         }
-        if type == "peer.up", let own = event["identity"] as? [String: Any], let peer = own["device"] as? String { liveOnlinePeers.insert(peer); publishLivePresence(); onPeerAvailable?();announce(peer, connection, current) }
-        if type == "peer.down", let own = event["identity"] as? [String: Any], let peer = own["device"] as? String { liveOnlinePeers.remove(peer); metadata.removeValue(forKey: peer); bridges.removeValue(forKey: peer)?.close(); callbacks.removeValue(forKey: peer); pending.removeValue(forKey: peer); opening.remove(peer); publishLivePresence() }
+        if type == "peer.up", let own = event["identity"] as? [String: Any], let peer = own["device"] as? String { liveOnlinePeers.insert(peer); publishLivePresence(); onPeerAvailable?(); announce(peer, connection, current, force: true) }
+        if type == "peer.down", let own = event["identity"] as? [String: Any], let peer = own["device"] as? String { liveOnlinePeers.remove(peer); metadata.removeValue(forKey: peer); lastAnnouncedAt.removeValue(forKey: peer); bridges.removeValue(forKey: peer)?.close(); callbacks.removeValue(forKey: peer); pending.removeValue(forKey: peer); opening.remove(peer); publishLivePresence(); notifyPeersIfNeeded() }
         if type == "message", event["offline"] as? Bool != true, let peer = event["from"] as? String, let data = event["data"] as? Data,
             let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], object["type"] as? String == "clipy.presence",
             let name = object["name"] as? String, let addresses = object["addresses"] as? [String], addresses.count <= 8,
             let port = object["port"] as? Int, (1...65535).contains(port), metadata.count < 7 || metadata[peer] != nil {
             guard let lanID = Self.lanPeerID(relayID: peer, presence: object), lanID != id else { return }
             let first = metadata[peer] == nil; metadata[peer] = Peer(id: lanID, name: String(name.prefix(100)), addresses: addresses, port: UInt16(port)); liveOnlinePeers.insert(peer); publishLivePresence()
-            if first { announce(peer, connection, current) }; onPeers(Array(metadata.values))
+            if first { announce(peer, connection, current, force: true) }; notifyPeersIfNeeded()
         }
         if type == "stream.open", let peer = event["from"] as? String {
             let peerLanID = metadata[peer]?.id ?? Self.lanPeerID(relayID: peer, presence: [:]) ?? peer
@@ -415,19 +452,26 @@ final class SyncRelayClient: @unchecked Sendable {
             }
         }
     }
-    private func lost(_ current: Int, reason: String) {
+    private func lost(_ current: Int, reason: String, authFailed: Bool = false) {
         membershipChecked = false
         guard current == generation, !stopped else { return }; generation += 1
         reconnects += 1
         let uptime = connectedAt.map { " after \(Int(Date().timeIntervalSince($0)))s" } ?? " (not connected)"
-        appLog("Relay: lost\(uptime), reason=\(reason); retry in \(Int(backoff))s (reconnects=\(reconnects))", level: .warning)
+        if authFailed {
+            self.authFailed = true
+            appLog("Relay: auth failure\(uptime), reason=\(reason); stopping automatic reconnect until settings change", level: .warning)
+        } else {
+            appLog("Relay: lost\(uptime), reason=\(reason); retry in \(Int(backoff))s (reconnects=\(reconnects))", level: .warning)
+        }
         connectedAt = nil
-        SyncRelayConnectionState.shared.disconnected(statusOwner)
-        timer?.cancel(); timer = nil; metadata.removeAll(); liveOnlinePeers.removeAll(); pending.removeAll(); pendingV2.removeAll(); callbacks.removeAll(); opening.removeAll()
+        if !authFailed { SyncRelayConnectionState.shared.disconnected(statusOwner) }
+        timer?.cancel(); timer = nil; metadata.removeAll(); lastNotifiedPeers.removeAll(); lastAnnouncedAt.removeAll(); liveOnlinePeers.removeAll(); pending.removeAll(); pendingV2.removeAll(); callbacks.removeAll(); opening.removeAll()
         for bridge in Array(bridges.values) { bridge.close() }; bridges.removeAll()
         if let connection = client { Task { await connection.close() } }; client = nil
         if let pipe = v2Pipe { Task { await pipe.close() } }; v2Pipe = nil
-        let work = DispatchWorkItem { [weak self] in self?.connect() }; retry = work; queue.asyncAfter(deadline: .now() + backoff, execute: work); backoff = min(backoff * 2, 30)
+        retry?.cancel(); retry = nil
+        guard !authFailed else { return }
+        let work = DispatchWorkItem { [weak self] in self?.retry = nil; self?.connect() }; retry = work; queue.asyncAfter(deadline: .now() + backoff, execute: work); backoff = min(backoff * 2, 30)
     }
     func stop() { queue.async { self.stopped = true; SyncRelayConnectionState.shared.end(self.statusOwner); self.generation += 1; self.retry?.cancel(); self.timer?.cancel(); self.runTask?.cancel(); if let client = self.client { Task { await client.close() } }; self.client = nil; if let pipe = self.v2Pipe { Task { await pipe.close() } }; self.v2Pipe = nil; for bridge in Array(self.bridges.values) { bridge.close() }; self.bridges.removeAll(); self.liveOnlinePeers.removeAll(); self.callbacks.removeAll(); self.pending.removeAll(); self.pendingV2.removeAll() } }
 }

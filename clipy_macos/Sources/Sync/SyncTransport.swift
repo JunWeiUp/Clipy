@@ -89,10 +89,11 @@ extension SyncManager {
 
     /// Cache/manual attempts validate a remembered identity. They must not hide
     /// the same address from a user scan, which may discover a replacement peer.
-    /// Only scans participate in scan-to-scan throttling; no new resident state.
+    /// Keep separate buckets for scan vs. non-scan dials so concurrent cache/manual/direct
+    /// dials to the same endpoint are deduplicated without suppressing an explicit scan.
     func reserveScanDial(host: String, port: UInt16, reason: String, now: Date = Date()) -> Bool {
-        guard reason == "scan" else { return true }
-        let key = "\(host):\(port)"
+        let bucket = (reason == "scan") ? "scan" : "dial"
+        let key = "\(bucket):\(host):\(port)"
         dialDedupLock.lock()
         defer { dialDedupLock.unlock() }
         if let last = lastDialAt[key], now.timeIntervalSince(last) < dialDedupTTL { return false }
@@ -298,7 +299,7 @@ extension SyncManager {
         discardIncomingFiles(from: peerId)
         diagnostics.noteSessionDown(peerId: peerId)
         appLog("Session closed with \(peerId.prefix(8)) reason=\(reason) host=\(session.host.hasPrefix("relay:") ? "relay" : session.host) age=\(String(format: "%.1f", closedAt.timeIntervalSince(session.createdAt)))s lastPong=\(String(format: "%.1f", closedAt.timeIntervalSince(session.lastPong)))s lastInbound=\(String(format: "%.1f", closedAt.timeIntervalSince(session.lastInbound)))s")
-        if scheduleReconnect { relayClient?.refreshPeers() }
+        if scheduleReconnect { relayClient?.refreshPeers(userInitiated: false) }
         guard scheduleReconnect, !(keepaliveDriven && !session.isClient) else { return }
         self.scheduleReconnect(peerId: peerId)
     }

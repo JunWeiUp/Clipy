@@ -526,6 +526,15 @@ enum L10nKey: String {
     case passwordStrengthFair
     case passwordStrengthStrong
     case passwordStrengthVeryStrong
+    case quickRandomPassword
+    case quickRandomPasswordHint
+    case quickRandomPasswordSettings
+    case quickRandomPasswordCopied
+    case quickSendToLastDevice
+    case quickSendDirectBadge
+    case quickSendDefaultHint
+    case quickSendEmptyClipboard
+    case quickSendSucceeded
     case menuTools
     case settingsAbout
     case settingsVersion
@@ -1065,6 +1074,15 @@ struct L10n {
             .passwordStrengthFair: "中",
             .passwordStrengthStrong: "强",
             .passwordStrengthVeryStrong: "极强",
+            .quickRandomPassword: "随机密码生成",
+            .quickRandomPasswordHint: "按密码工具偏好生成（%@）",
+            .quickRandomPasswordSettings: "调整密码偏好",
+            .quickRandomPasswordCopied: "已复制随机密码",
+            .quickSendToLastDevice: "发送到 %@",
+            .quickSendDirectBadge: "直接发送",
+            .quickSendDefaultHint: "发送当前剪贴板文本或文件",
+            .quickSendEmptyClipboard: "当前剪贴板没有可发送的文本或文件",
+            .quickSendSucceeded: "已发送到 %@",
             .menuTools: "工具",
             .settingsAbout: "关于与诊断",
             .settingsVersion: "版本",
@@ -1593,6 +1611,15 @@ struct L10n {
             .passwordStrengthFair: "Fair",
             .passwordStrengthStrong: "Strong",
             .passwordStrengthVeryStrong: "Very Strong",
+            .quickRandomPassword: "Random Password",
+            .quickRandomPasswordHint: "Uses Password Tool preferences (%@)",
+            .quickRandomPasswordSettings: "Password Preferences",
+            .quickRandomPasswordCopied: "Random password copied",
+            .quickSendToLastDevice: "Send to %@",
+            .quickSendDirectBadge: "Send Now",
+            .quickSendDefaultHint: "Send current clipboard text or file",
+            .quickSendEmptyClipboard: "No text or file in clipboard to send",
+            .quickSendSucceeded: "Sent to %@",
             .menuTools: "Tools",
             .settingsAbout: "About & Diagnostics",
             .settingsVersion: "Version",

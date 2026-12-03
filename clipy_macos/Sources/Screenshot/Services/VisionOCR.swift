@@ -66,11 +66,29 @@ enum VisionOCR {
         }
     }
 
+    static func makeRequest(
+        for image: CGImage,
+        kind: OCRRequestKind,
+        patterns: [String] = [],
+        languagePreference: ScreenshotOCRLanguage = PreferencesManager.shared.screenshotOCRLanguage
+    ) -> OCRRequest {
+        let isTextRequest = (kind == .text || kind == .textAndQR)
+        return OCRRequest(
+            path: "",
+            maxPixelSize: min(16_384, max(image.width, image.height)),
+            languages: isTextRequest ? languagePreference.recognitionLanguages : [],
+            kind: kind,
+            matchingPatterns: patterns,
+            automaticLanguageDetection: isTextRequest && languagePreference == .auto
+        )
+    }
+
     private static func submit(_ image: CGImage, kind: OCRRequestKind, patterns: [String] = [],
                                completion: @escaping (Result<OCRResponse, Error>) -> Void) -> OCRTask {
-        OCRRecognitionQueue.shared.submit(image: image,
-            request: OCRRequest(path: "", maxPixelSize: min(16_384, max(image.width, image.height)),
-                                kind: kind, matchingPatterns: patterns, automaticLanguageDetection: true),
-            completion: completion)
+        OCRRecognitionQueue.shared.submit(
+            image: image,
+            request: makeRequest(for: image, kind: kind, patterns: patterns),
+            completion: completion
+        )
     }
 }

@@ -54,12 +54,13 @@ extension SyncNetworkRecoveryMethods on SyncManager {
         }
       }
       // Refreshing here would re-announce peers and re-trigger this probe.
-      if (!fromRelayPeer) _relay?.refreshPeers();
+      if (!fromRelayPeer) _relay?.refreshPeers(userInitiated: false);
     });
   }
 
   void _startConnectivityMonitoring() {
     _connectivitySub?.cancel();
+    _connectivityDebounceTimer?.cancel();
     final epoch = _runLifecycle.epoch;
     String? previous;
     _connectivitySub = Connectivity().onConnectivityChanged.listen((results) {
@@ -73,16 +74,26 @@ extension SyncNetworkRecoveryMethods on SyncManager {
           !isEnabled) {
         return;
       }
-      _probeNetworkSessions(trigger: 'connectivityChanged');
-      _relay?.networkChanged();
-      unawaited(_recoverAfterNetworkRestore(epoch));
+      _connectivityDebounceTimer?.cancel();
+      _connectivityDebounceTimer = Timer(SyncManager._connectivityDebounce, () {
+        if (!_isRunCurrent(epoch) || !isEnabled) return;
+        _syncTickDialBackoff.clear();
+        _probeNetworkSessions(trigger: 'connectivityChanged');
+        unawaited(_refreshRelayNetwork(epoch));
+        unawaited(_recoverAfterNetworkRestore(epoch));
+      });
     });
+  }
+
+  Future<void> _refreshRelayNetwork(int epoch) async {
+    final addrs = await localIPv4Addresses();
+    if (!_isRunCurrent(epoch)) return;
+    _relay?.updateAddresses(addrs);
+    _relay?.networkChanged();
   }
 
   /// Authorized cache dials only — full /24 scan is user refresh.
   Future<void> _recoverAfterNetworkRestore(int epoch) async {
-    if (!_isRunCurrent(epoch)) return;
-    await _loadEndpointCache();
     if (!_isRunCurrent(epoch)) return;
     final missing = authorizedPeerIds
         .where((id) => !_sessions.containsKey(id))

@@ -20,6 +20,7 @@ func runSyncTransportRegressionTests() {
     let manager = SyncManager()
     let scanTime = Date()
     check(manager.reserveScanDial(host: "192.0.2.85", port: 5566, reason: "cache", now: scanTime), "cached dial blocked")
+    check(!manager.reserveScanDial(host: "192.0.2.85", port: 5566, reason: "cache", now: scanTime), "duplicate concurrent cache dial bypassed throttling")
     check(manager.reserveScanDial(host: "192.0.2.85", port: 5566, reason: "scan", now: scanTime), "cached old identity suppressed explicit discovery")
     check(!manager.reserveScanDial(host: "192.0.2.85", port: 5566, reason: "scan", now: scanTime), "repeated scan bypassed throttling")
     check(manager.reserveScanDial(host: "192.0.2.85", port: 5566, reason: "scan", now: scanTime.addingTimeInterval(manager.dialDedupTTL)), "scan did not recover after cooldown")

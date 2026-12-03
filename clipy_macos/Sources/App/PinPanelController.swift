@@ -346,7 +346,7 @@ final class PinPanel: PinFloatingPanel, NSWindowDelegate {
         closePanel()
 
         // Activate the app so the editor window can become key (.regular policy).
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.activateApplication()
         DetachedEditorWindowController.open(image: editorImage, fromCapture: false)
     }
 

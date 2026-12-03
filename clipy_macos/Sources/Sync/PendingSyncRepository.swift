@@ -80,6 +80,21 @@ final class PendingSyncRepository {
 
     // MARK: - Read
 
+    /// Fast check before loading rows on periodic keepalive ticks.
+    func hasPending(forPeer peerId: String, ttl: TimeInterval) -> Bool {
+        queue.sync {
+            guard let db else { return false }
+            let cutoff = Date().addingTimeInterval(-ttl).timeIntervalSince1970
+            let sql = "SELECT 1 FROM pending_sync WHERE peer_id = ? AND enqueue_at >= ? LIMIT 1"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, peerId)
+            sqlite3_bind_double(stmt, 2, cutoff)
+            return sqlite3_step(stmt) == SQLITE_ROW
+        }
+    }
+
     /// All due (non-expired) pending frames for a peer, oldest first.
     func fetchDue(forPeer peerId: String, ttl: TimeInterval,
                   excluding: Set<String> = [], includeData: Bool = true,

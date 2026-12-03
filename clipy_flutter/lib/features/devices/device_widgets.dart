@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'mac_screen_controls.dart';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:file_picker/file_picker.dart';
 import '../../sync_manager.dart';
@@ -39,20 +41,38 @@ Future<void> pickAndSendFileToDevice(
   }
 }
 
+Future<String?> _resolveSendTextInitialValue(String? initialText) async {
+  if (initialText != null) return initialText;
+  final isMobile =
+      defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS;
+  if (!isMobile) return null;
+  try {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text != null && text.trim().isNotEmpty) return text;
+  } catch (_) {}
+  return null;
+}
+
 Future<void> showSendTextToDeviceDialog(
   BuildContext context,
   DiscoveredPeer peer, {
   String? initialText,
 }) async {
   final l10n = context.l10n;
+  final resolvedInitialText = await _resolveSendTextInitialValue(initialText);
+  if (!context.mounted) return;
   final text = await (Platform.isIOS
       ? showCupertinoDialog<String>(
           context: context,
-          builder: (_) => _SendTextDialog(peer: peer, initialText: initialText),
+          builder: (_) =>
+              _SendTextDialog(peer: peer, initialText: resolvedInitialText),
         )
       : showDialog<String>(
           context: context,
-          builder: (_) => _SendTextDialog(peer: peer, initialText: initialText),
+          builder: (_) =>
+              _SendTextDialog(peer: peer, initialText: resolvedInitialText),
         ));
   if (text == null || !context.mounted) return;
   try {
@@ -82,7 +102,10 @@ class _SendTextDialog extends StatefulWidget {
 }
 
 class _SendTextDialogState extends State<_SendTextDialog> {
-  late final _text = TextEditingController(text: widget.initialText);
+  late final _text = TextEditingController(text: widget.initialText)
+    ..selection = TextSelection.collapsed(
+      offset: widget.initialText?.length ?? 0,
+    );
   void _submit(BuildContext context) {
     final value = _text.text.trim();
     if (value.isEmpty) return;

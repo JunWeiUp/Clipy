@@ -112,6 +112,27 @@ class PreferencesManager {
         }
     }
 
+    /// 密码工具中配置的随机密码生成偏好（供密码工具与片段快捷悬浮窗共享）。
+    var passwordOptions: PasswordOptions {
+        get { PasswordOptionsStore.load(from: defaults) }
+        set {
+            let normalized = newValue.clamped()
+            guard PasswordOptionsStore.load(from: defaults) != normalized else { return }
+            PasswordOptionsStore.save(normalized, to: defaults)
+            NotificationCenter.default.post(name: .passwordOptionsDidChange, object: normalized)
+        }
+    }
+
+    /// 最近一次成功发送过内容的设备；从未发送过时为 nil（快捷发送按钮隐藏）。
+    var lastSentDevice: LastSentDevice? {
+        get { LastSentDeviceStore.load(from: defaults) }
+        set {
+            guard LastSentDeviceStore.load(from: defaults) != newValue else { return }
+            LastSentDeviceStore.save(newValue, to: defaults)
+            NotificationCenter.default.post(name: .lastSentDeviceDidChange, object: newValue)
+        }
+    }
+
     var appLanguage: AppLanguage {
         get {
             guard let rawValue = defaults.string(forKey: appLanguageKey),

@@ -135,8 +135,10 @@ extension SyncDiscoveryMethods on SyncManager {
       return;
     }
     _lastAutoRediscoverAt = now;
+    final streak = _autoRediscoverFailStreak;
+    _autoRediscoverFailStreak = 0;
     appLog(
-      'Auto rediscover: $_autoRediscoverFailStreak consecutive authorized '
+      'Auto rediscover: $streak consecutive authorized '
       'dial failures — scanning /24 for missing peers',
     );
     triggerCrossBandDiscovery(scanFullSubnet: true);

@@ -113,7 +113,137 @@ func runMenuBarPanelRegressionTests() {
     check(model.page == .capture, "capture shortcut did not open detail page")
     model.escape(); check(model.page == .home, "Escape did not leave detail page")
     model.end()
-    print("Menu bar panel regressions passed (geometry, keyboard, focus/clipboard guards, stale searches, close/reopen, global snippet search).")
+
+    // Foreground presentation & activation classification
+    let activatingActions: [MenuBarPanelModel.Action] = [
+        .search(""), .snippets, .preferences, .syncSettings, .notifications,
+        .word, .wordBook, .password, .keepAwakeSettings, .screenshotSettings,
+        .sendText("peer"), .sendFile("peer")
+    ]
+    for action in activatingActions {
+        check(action.activatesClipyWindow, "window/dialog action must activate Clipy before dismiss")
+    }
+    let nonActivatingActions: [MenuBarPanelModel.Action] = [
+        .toggleKeepAwake, .region, .window, .fullscreen, .permission
+    ]
+    for action in nonActivatingActions {
+        check(!action.activatesClipyWindow, "non-activating/external action must not steal app activation")
+    }
+    let testHosting = HostingWindow(title: "Test", size: CGSize(width: 200, height: 120)) { EmptyView() }
+    check(testHosting.collectionBehavior.contains(.moveToActiveSpace), "HostingWindow must move to active Space when shown")
+    let allSpacesWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+                                   styleMask: [.titled], backing: .buffered, defer: false)
+    allSpacesWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    AppWindowPresentation.bringToFront(allSpacesWindow)
+    check(allSpacesWindow.collectionBehavior.contains(.canJoinAllSpaces)
+          && !allSpacesWindow.collectionBehavior.contains(.moveToActiveSpace),
+          "bringToFront must not add .moveToActiveSpace onto .canJoinAllSpaces window")
+    allSpacesWindow.close()
+
+    // Password preference persistence + quick random password generation
+    let pwSuiteName = "clipy.password-options-tests." + UUID().uuidString
+    let pwSuite = UserDefaults(suiteName: pwSuiteName)!
+    pwSuite.removePersistentDomain(forName: pwSuiteName)
+    defer { pwSuite.removePersistentDomain(forName: pwSuiteName) }
+
+    check(PasswordOptionsStore.load(from: pwSuite) == PasswordOptions(), "default password options changed")
+    var saved = PasswordOptions(length: 24, useLowercase: false, useUppercase: true,
+                                useDigits: true, useSymbols: false, excludeAmbiguous: true)
+    PasswordOptionsStore.save(saved, to: pwSuite)
+    let loaded = PasswordOptionsStore.load(from: pwSuite)
+    check(loaded == saved, "password options round-trip failed")
+
+    saved.length = 2
+    PasswordOptionsStore.save(saved, to: pwSuite)
+    check(PasswordOptionsStore.load(from: pwSuite).length == 8, "password length below minimum not clamped")
+    saved.length = 200
+    PasswordOptionsStore.save(saved, to: pwSuite)
+    check(PasswordOptionsStore.load(from: pwSuite).length == 64, "password length above maximum not clamped")
+
+    let vm = PasswordViewModel(
+        loadOptions: { PasswordOptionsStore.load(from: pwSuite) },
+        saveOptions: { PasswordOptionsStore.save($0, to: pwSuite) }
+    )
+    vm.setLength(18)
+    vm.binding(\.useSymbols).wrappedValue = false
+    vm.binding(\.useLowercase).wrappedValue = false
+    vm.binding(\.useUppercase).wrappedValue = true
+    vm.binding(\.useDigits).wrappedValue = true
+    vm.binding(\.excludeAmbiguous).wrappedValue = true
+    let persisted = PasswordOptionsStore.load(from: pwSuite)
+    check(persisted.length == 18 && !persisted.useSymbols && !persisted.useLowercase
+          && persisted.useUppercase && persisted.useDigits && persisted.excludeAmbiguous,
+          "PasswordViewModel edits did not persist")
+
+    let quick = PasswordGenerator.generateQuick(options: persisted)
+    check(quick.count == 18, "quick password length mismatch: \(quick.count)")
+    for ch in quick {
+        check((ch.isASCII && (ch.isUppercase || ch.isNumber)) && !PasswordOptions.ambiguous.contains(ch),
+              "quick password violated persisted character set or ambiguous exclusion: \(ch)")
+    }
+
+    let emptyCharset = PasswordOptions(length: 14, useLowercase: false, useUppercase: false,
+                                       useDigits: false, useSymbols: false, excludeAmbiguous: true)
+    let fallbackQuick = PasswordGenerator.generateQuick(options: emptyCharset)
+    check(fallbackQuick.count == 14 && fallbackQuick.allSatisfy { !PasswordOptions.ambiguous.contains($0) },
+          "quick password fallback failed when all charsets were off")
+
+    var quickActionReceived: MenuBarPanelModel.HistoryAction?
+    model.onQuickPassword = { quickActionReceived = $0 }
+    model.onQuickPassword?(.use)
+    check(quickActionReceived == .use, "panel quick password use callback failed")
+    model.onQuickPassword?(.copy)
+    check(quickActionReceived == .copy, "panel quick password copy callback failed")
+
+    // Last-sent device persistence + quick clipboard payload detection
+    let deviceSuiteName = "clipy.last-sent-device-tests." + UUID().uuidString
+    let deviceSuite = UserDefaults(suiteName: deviceSuiteName)!
+    deviceSuite.removePersistentDomain(forName: deviceSuiteName)
+    defer { deviceSuite.removePersistentDomain(forName: deviceSuiteName) }
+
+    check(LastSentDeviceStore.load(from: deviceSuite) == nil, "last sent device must be nil before any send")
+    check(QuickDeviceSender.resolvedLastSentDevice(stored: nil, available: []) == nil,
+          "quick send button must stay hidden when no device was sent")
+
+    let sentDevice = LastSentDevice(peerId: "peer-1", displayName: "Old Name")
+    LastSentDeviceStore.save(sentDevice, to: deviceSuite)
+    check(LastSentDeviceStore.load(from: deviceSuite) == sentDevice, "last sent device round-trip failed")
+
+    let liveEntry = DeviceEntry(displayName: "Renamed Phone", peerId: "peer-1", originalName: "Phone",
+                                host: "192.168.1.2", port: 5566)
+    let resolved = QuickDeviceSender.resolvedLastSentDevice(stored: sentDevice, available: [liveEntry])
+    check(resolved == LastSentDevice(peerId: "peer-1", displayName: "Renamed Phone"),
+          "resolved last sent device did not refresh live display name")
+    check(QuickDeviceSender.resolvedLastSentDevice(stored: sentDevice, available: []) == sentDevice,
+          "offline last sent device did not fall back to stored name")
+    LastSentDeviceStore.save(nil, to: deviceSuite)
+    check(LastSentDeviceStore.load(from: deviceSuite) == nil, "clearing last sent device failed")
+
+    let pb = NSPasteboard.withUniqueName()
+    defer { pb.releaseGlobally() }
+    pb.clearContents()
+    check(QuickClipboardSendPayload.read(from: pb) == nil, "empty pasteboard produced quick send payload")
+    pb.setString("   \n\t  ", forType: .string)
+    check(QuickClipboardSendPayload.read(from: pb) == nil, "whitespace pasteboard produced quick send payload")
+    pb.clearContents()
+    pb.setString("hello clipy", forType: .string)
+    check(QuickClipboardSendPayload.read(from: pb) == .text("hello clipy"), "text pasteboard quick send payload mismatch")
+
+    let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("clipy-quick-send-\(UUID().uuidString).txt")
+    try! Data("file-body".utf8).write(to: tmpFile)
+    defer { try? FileManager.default.removeItem(at: tmpFile) }
+    pb.clearContents()
+    // Finder writes both file URL and filename string; file must take precedence over plain text.
+    pb.writeObjects([tmpFile as NSURL])
+    pb.setString(tmpFile.lastPathComponent, forType: .string)
+    if case .files(let urls) = QuickClipboardSendPayload.read(from: pb) {
+        check(urls.count == 1 && urls[0].standardizedFileURL.path == tmpFile.standardizedFileURL.path,
+              "file pasteboard URL mismatch")
+    } else {
+        check(false, "file pasteboard was not prioritized over filename text")
+    }
+
+    print("Menu bar panel regressions passed (geometry, keyboard, focus/clipboard guards, stale searches, close/reopen, global snippet search, foreground presentation, password persistence/quick generation, quick send to last device).")
 }
 
 /// Optional app-owned render fixture: fictional content only, no live clipboard,

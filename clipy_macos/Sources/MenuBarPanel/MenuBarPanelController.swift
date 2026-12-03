@@ -49,6 +49,16 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
             guard let self, let snippet = SnippetManager.shared.snippet(id: id) else { return }
             self.use(HistoryEntry(item: .text(snippet.content), date: Date(), sourceApp: nil, contentHash: nil), action: .use, reorder: false)
         }
+        model.onQuickPassword = { [weak self] action in
+            guard let self else { return }
+            let password = PasswordGenerator.generateQuick(options: PreferencesManager.shared.passwordOptions)
+            guard !password.isEmpty else { return }
+            self.use(HistoryEntry(item: .text(password), date: Date(), sourceApp: nil, contentHash: nil),
+                     action: action, reorder: false, copyNotice: L10n.t(.quickRandomPasswordCopied))
+        }
+        model.onQuickSendToLastDevice = { [weak self] in
+            self?.sendClipboardToLastDevice()
+        }
         model.onClose = { [weak self] in self?.dismiss() }
         sizeObservers = [
             model.$page.sink { [weak self] _ in self?.scheduleResize() },
@@ -67,6 +77,12 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         observe(NotificationCenter.default, NSApplication.didChangeScreenParametersNotification) { $0.dismiss() }
         observe(NSWorkspace.shared.notificationCenter, NSWorkspace.willSleepNotification) { $0.dismiss() }
         observe(DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsLocked")) { $0.dismiss() }
+        observe(NotificationCenter.default, .passwordOptionsDidChange) { owner in
+            owner.model.passwordOptions = PreferencesManager.shared.passwordOptions
+        }
+        observe(NotificationCenter.default, .lastSentDeviceDidChange) { owner in
+            owner.refreshLastSentDevice()
+        }
         observe(NSWorkspace.shared.notificationCenter, NSWorkspace.didActivateApplicationNotification) { owner in
             if owner.isVisible && !owner.model.pinned && owner.panel?.isKeyWindow != true { owner.dismiss() }
         }
@@ -84,7 +100,10 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     }
     func toggle(from button: NSStatusBarButton) { isVisible ? dismiss() : show(from: button) }
     func show(from button: NSStatusBarButton) {
-        if isVisible { panel?.makeKeyAndOrderFront(nil); return }
+        if isVisible {
+            if let panel { AppWindowPresentation.bringNonActivatingPanelToFront(panel) }
+            return
+        }
         guard let buttonWindow = button.window else { return }
         generation &+= 1
         previousApp = NSWorkspace.shared.frontmostApplication
@@ -107,7 +126,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         host.sizingOptions = []
         window.contentViewController = host
         window.setFrame(frame, display: false)
-        window.makeKeyAndOrderFront(nil)
+        AppWindowPresentation.bringNonActivatingPanelToFront(window)
         // Never activate Clipy here: its caller remains the paste target.
         onVisibilityChanged?(true)
         installInputMonitors()
@@ -197,6 +216,46 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         model.devices = SyncManager.shared.availableDeviceEntries
         model.notificationCount = NotificationManager.shared.notificationCount
         model.notifications = NotificationManager.shared.fetchPage(offset: 0, limit: 12)
+        model.passwordOptions = PreferencesManager.shared.passwordOptions
+        refreshLastSentDevice()
+    }
+
+    private func refreshLastSentDevice() {
+        let device = QuickDeviceSender.resolvedLastSentDevice(available: model.devices.isEmpty ? SyncManager.shared.availableDeviceEntries : model.devices)
+        model.lastSentDevice = device
+        if device != nil {
+            let chinese = PreferencesManager.shared.appLanguage == .zh
+            model.quickSendSummary = QuickClipboardSendPayload.read()?.summary(chinese: chinese)
+        } else {
+            model.quickSendSummary = nil
+        }
+    }
+
+    private func showNotice(_ message: String) {
+        model.notice = message
+        let ticket = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            if self?.generation == ticket, self?.model.notice == message {
+                self?.model.notice = nil
+            }
+        }
+    }
+
+    private func sendClipboardToLastDevice() {
+        guard let target = QuickDeviceSender.resolvedLastSentDevice() else { return }
+        QuickDeviceSender.sendCurrentClipboard(to: target) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                self.showNotice(L10n.format(.quickSendSucceeded, target.displayName))
+            case .failure(.emptyClipboard):
+                self.showNotice(L10n.t(.quickSendEmptyClipboard))
+            case .failure(.folderPreparationFailed):
+                self.showNotice(L10n.t(.folderSendPreparationFailed))
+            case .failure(.sendFailed):
+                self.showNotice(L10n.t(.sendFailed))
+            }
+        }
     }
     private func installInputMonitors() {
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
@@ -236,6 +295,12 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         }
     }
     private func handoff(_ action: MenuBarPanelModel.Action) {
+        // Activate synchronously inside the user's click event before tearing down
+        // the non-activating panel so macOS 14+ cooperative activation grants foreground
+        // focus to the Clipy window or modal dialog opened next.
+        if action.activatesClipyWindow {
+            AppWindowPresentation.activateApplication()
+        }
         dismiss()
         let ticket = generation
         DispatchQueue.main.async { [weak self] in
@@ -258,7 +323,8 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
             }
         }
     }
-    private func use(_ entry: HistoryEntry, action: MenuBarPanelModel.HistoryAction, reorder: Bool = true) {
+    private func use(_ entry: HistoryEntry, action: MenuBarPanelModel.HistoryAction,
+                     reorder: Bool = true, copyNotice: String? = nil) {
         let manager = ClipboardManager.shared
         if action == .reveal {
             dismiss(); manager.revealInFinder(for: entry); return
@@ -273,7 +339,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         default: manager.copyToPasteboard(entry, simulatePaste: false)
         }
         if action == .copy {
-            model.notice = L10n.t(.panelCopied)
+            model.notice = copyNotice ?? L10n.t(.panelCopied)
             let ticket = generation
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 if self?.generation == ticket { self?.model.notice = nil }

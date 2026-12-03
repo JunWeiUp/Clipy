@@ -65,6 +65,20 @@ func runOCRMemoryRegressionTests() {
                             bytesPerRow: 64, space: CGColorSpaceCreateDeviceRGB(),
                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     let image = context.makeImage()!
+    let zhEnRequest = VisionOCR.makeRequest(for: image, kind: .textAndQR, languagePreference: .chineseEnglish)
+    ocrCheck(zhEnRequest.languages == ScreenshotOCRLanguage.chineseEnglish.recognitionLanguages
+             && !zhEnRequest.automaticLanguageDetection,
+             "chineseEnglish screenshot OCR must pass explicit languages and disable automaticLanguageDetection")
+    let enRequest = VisionOCR.makeRequest(for: image, kind: .text, languagePreference: .english)
+    ocrCheck(enRequest.languages == ScreenshotOCRLanguage.english.recognitionLanguages
+             && !enRequest.automaticLanguageDetection,
+             "english screenshot OCR must pass explicit languages and disable automaticLanguageDetection")
+    let autoRequest = VisionOCR.makeRequest(for: image, kind: .textAndQR, languagePreference: .auto)
+    ocrCheck(autoRequest.languages.isEmpty && autoRequest.automaticLanguageDetection,
+             "auto screenshot OCR must enable automaticLanguageDetection with empty languages")
+    let faceRequest = VisionOCR.makeRequest(for: image, kind: .faces, languagePreference: .auto)
+    ocrCheck(faceRequest.languages.isEmpty && !faceRequest.automaticLanguageDetection,
+             "non-text detection request must not enable text language detection")
     let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
     let queue = OCRRecognitionQueue(maximumJobs: 2, maximumBytes: 2_048) { _, _, task in
         entered.signal()

@@ -691,16 +691,28 @@ extension OverlayWindowController: OverlayViewDelegate {
 
     func overlayViewDidRequestOCR() {
         guard let view = overlayView else { return }
+        if view.scanRecognition.isRunning {
+            appLog("Screenshot OCR: ignored repeat request while recognition is in progress", level: .info)
+            return
+        }
         let generation = view.scanRecognition.begin()
         guard let image = captureRegion(),
               let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            appLog("Screenshot OCR: failed to prepare selection image", level: .warning)
             view.showOverlayError("Failed to process image")
             return
         }
+        appLog("Screenshot OCR: started (\(cgImage.width)x\(cgImage.height))", level: .info)
+        view.setOverlayStatus(L("Recognizing text..."))
         view.scanRecognition.task = VisionOCR.performTextAndQRCodeRecognition(cgImage: cgImage) { [weak self, weak view] result in
-            guard let self, let view, view.scanRecognition.isCurrent(generation) else { return }
+            guard let self, let view, view.scanRecognition.isCurrent(generation) else {
+                appLog("Screenshot OCR: discarded stale or cancelled result", level: .info)
+                return
+            }
             view.scanRecognition.finish(generation)
+            view.setOverlayStatus(nil)
             if let error = result.error {
+                appLog("Screenshot OCR: failed (\(error.localizedDescription))", level: .warning)
                 view.showOverlayError("OCR failed: \(error.localizedDescription)")
                 return
             }

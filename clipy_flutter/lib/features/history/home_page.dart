@@ -69,6 +69,8 @@ class _HomePageState extends State<HomePage>
   StreamSubscription? _sidebarPeers;
   StreamSubscription? _sidebarNotifications;
   Timer? _sidebarRefresh;
+  Timer? _progressUiTimer;
+  bool _progressUiDirty = false;
   bool _countLoading = false;
   bool _countDirty = false;
 
@@ -173,12 +175,25 @@ class _HomePageState extends State<HomePage>
       progress,
     ) {
       if (!mounted) return;
-      setState(() {
-        if (progress.isCompleted || progress.isFailed) {
+      if (progress.isCompleted || progress.isFailed) {
+        _progressUiTimer?.cancel();
+        _progressUiTimer = null;
+        _progressUiDirty = false;
+        setState(() {
           _activeTransfers.remove(progress.fileId);
-        } else {
-          _activeTransfers[progress.fileId] = progress;
-        }
+        });
+        return;
+      }
+      _activeTransfers[progress.fileId] = progress;
+      if (_progressUiTimer?.isActive ?? false) {
+        _progressUiDirty = true;
+        return;
+      }
+      setState(() {});
+      _progressUiTimer = Timer(const Duration(milliseconds: 100), () {
+        if (!mounted || !_progressUiDirty) return;
+        _progressUiDirty = false;
+        setState(() {});
       });
     });
     _fileSubscription = SyncManager.instance.onFileReceived.listen((fileName) {
@@ -209,6 +224,7 @@ class _HomePageState extends State<HomePage>
     _sharePeersSubscription?.cancel();
     _fileSubscription?.cancel();
     _progressSubscription?.cancel();
+    _progressUiTimer?.cancel();
     _transition.dispose();
     _historyFilter.dispose();
     _windowsSearch.dispose();

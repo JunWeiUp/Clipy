@@ -558,7 +558,7 @@ struct SyncRelayGroupView: View {
     }
     private func readQR() {
         let panel = NSOpenPanel();panel.canChooseDirectories = false;panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK,let url = panel.url else { return }
+        guard AppWindowPresentation.runModal(panel) == .OK,let url = panel.url else { return }
         model.perform {
             let value = try await Task.detached { () -> String in
                 let request = VNDetectBarcodesRequest();request.symbologies = [.qr];try VNImageRequestHandler(url:url).perform([request])

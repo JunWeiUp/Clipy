@@ -18,6 +18,18 @@ final class MenuBarPanelModel: ObservableObject {
     enum Action { case search(String), snippets, preferences, syncSettings, notifications, word, wordBook, password, toggleKeepAwake, keepAwakeSettings
         case region, window, fullscreen, screenshotSettings, permission
         case sendText(String), sendFile(String)
+
+        /// Whether this action opens a Clipy window or modal dialog that must come above other apps.
+        var activatesClipyWindow: Bool {
+            switch self {
+            case .search, .snippets, .preferences, .syncSettings, .notifications,
+                 .word, .wordBook, .password, .keepAwakeSettings, .screenshotSettings,
+                 .sendText, .sendFile:
+                return true
+            case .toggleKeepAwake, .region, .window, .fullscreen, .permission:
+                return false
+            }
+        }
     }
     enum Tool: String, CaseIterable {
         case capture, word, wordBook, password, keepAwake
@@ -66,9 +78,14 @@ final class MenuBarPanelModel: ObservableObject {
     @Published private(set) var loading = false
     @Published var focusRequest = 0
     @Published var notice: String?
+    @Published var passwordOptions: PasswordOptions = PreferencesManager.shared.passwordOptions
+    @Published var lastSentDevice: LastSentDevice?
+    @Published var quickSendSummary: String?
     var onAction: ((Action) -> Void)?
     var onHistory: ((HistoryEntry, HistoryAction) -> Void)?
     var onSnippet: ((UUID) -> Void)?
+    var onQuickPassword: ((HistoryAction) -> Void)?
+    var onQuickSendToLastDevice: (() -> Void)?
     var onClose: (() -> Void)?
     private let search: Search
     private let queue: DispatchQueue
@@ -106,7 +123,7 @@ final class MenuBarPanelModel: ObservableObject {
         pending?.cancel(); pending = nil
         cancellation?.cancel(); cancellation = nil
         history = []; folders = []; devices = []; notifications = []
-        query = ""; selectedID = nil; loading = false; notice = nil
+        query = ""; selectedID = nil; loading = false; notice = nil; quickSendSummary = nil
     }
     func refreshHistory() { scheduleSearch(immediate: true) }
     func navigate(_ page: Page) { self.page = page; query = ""; selectedID = nil; notice = nil }

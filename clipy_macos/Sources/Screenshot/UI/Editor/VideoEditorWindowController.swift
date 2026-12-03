@@ -19,11 +19,11 @@ final class VideoEditorWindowController: NSObject, NSWindowDelegate {
     ///     source.
     static func open(url: URL, deleteOnClose: Bool = true) {
         let controller = VideoEditorWindowController()
-        controller.show(url: url, deleteOnClose: deleteOnClose)
-        activeControllers.append(controller)
-        if activeControllers.count == 1 {
+        if activeControllers.isEmpty {
             NSApp.setActivationPolicy(.regular)
         }
+        controller.show(url: url, deleteOnClose: deleteOnClose)
+        activeControllers.append(controller)
     }
 
     private func show(url: URL, deleteOnClose: Bool = true) {
@@ -79,8 +79,7 @@ final class VideoEditorWindowController: NSObject, NSWindowDelegate {
                                     deleteOnClose: deleteOnClose)
         win.contentView = view
 
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        AppWindowPresentation.bringToFront(win)
 
         self.window = win
         self.editorView = view

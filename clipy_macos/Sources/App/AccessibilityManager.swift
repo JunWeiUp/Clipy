@@ -52,7 +52,7 @@ enum AccessibilityManager {
             alert.addButton(withTitle: L10n.t(.openSystemSettings))
             alert.addButton(withTitle: L10n.t(.cancel))
 
-            let response = alert.runModal()
+            let response = AppWindowPresentation.runModal(alert)
             if response == .alertFirstButtonReturn {
                 requestSystemPrompt()
                 openSettings()

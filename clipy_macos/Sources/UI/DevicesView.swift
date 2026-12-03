@@ -763,14 +763,13 @@ private struct DevicesInspector: View {
     private func pickFiles() {
         sendNote = nil
         guard row.isOnline, syncEnabled else { sendError = L10n.t(.sendFailed); return }
-        NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.message = L10n.format(.chooseFileToSend, row.name)
         panel.prompt = L10n.t(.send)
-        guard panel.runModal() == .OK else { return }
+        guard AppWindowPresentation.runModal(panel) == .OK else { return }
         send(panel.urls)
     }
 

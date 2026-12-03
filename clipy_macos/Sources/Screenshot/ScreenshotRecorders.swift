@@ -215,13 +215,12 @@ final class ScreenshotRecorder: NSObject {
     /// A failed recording used to be log-only, so the user just saw the HUD
     /// disappear and assumed the file was saved somewhere.
     private static func presentRecordingFailure(_ error: Error?) {
-        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = L("Recording failed")
         alert.informativeText = error?.localizedDescription ?? L("The recording could not be saved.")
         alert.addButton(withTitle: L("OK"))
-        alert.runModal()
+        AppWindowPresentation.runModal(alert)
     }
 }
 
@@ -355,7 +354,7 @@ final class ScreenshotScroller {
         alert.alertStyle = .warning
         alert.addButton(withTitle: L("Open Settings"))
         alert.addButton(withTitle: L("Cancel"))
-        if alert.runModal() == .alertFirstButtonReturn {
+        if AppWindowPresentation.runModal(alert) == .alertFirstButtonReturn {
             AccessibilityManager.openSettings()
         }
     }

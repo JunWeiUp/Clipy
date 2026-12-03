@@ -192,7 +192,7 @@ extension OverlayView {
         // No host window (overlay already dismissed) — run it modally instead of
         // force-unwrapping into a crash.
         guard let hostWindow = window else {
-            guard panel.runModal() == .OK, let url = panel.url,
+            guard AppWindowPresentation.runModal(panel) == .OK, let url = panel.url,
                   let image = NSImage(contentsOf: url) else { return }
             applyCustomBeautifyBackground(image)
             return

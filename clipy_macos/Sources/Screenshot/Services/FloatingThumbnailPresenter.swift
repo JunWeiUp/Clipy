@@ -88,17 +88,22 @@ final class FloatingThumbnailPresenter {
         }
         controller.onEdit = { [weak controller] in
             guard let img = controller?.image else { return }
-            NSApp.activate(ignoringOtherApps: true)
+            AppWindowPresentation.activateApplication()
             DetachedEditorWindowController.open(image: img, fromCapture: false)
         }
         controller.onOCR = { [weak self, weak controller] in
             guard let self, let controller else { return }
+            if controller.scanRecognition.isRunning {
+                appLog("Thumbnail OCR: ignored repeat request while recognition is in progress", level: .info)
+                return
+            }
             let generation = controller.scanRecognition.begin()
             // OCR does not dismiss its thumbnail. Pause its timer until delivery;
             // explicit dismiss/replacement still cancels the request immediately.
             controller.setRecognitionInProgress(true)
             let image = controller.image
             guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                appLog("Thumbnail OCR: failed to prepare image", level: .warning)
                 controller.showRecognitionError(L("Failed to process image"))
                 return
             }
@@ -106,6 +111,7 @@ final class FloatingThumbnailPresenter {
                 guard let self, let controller, controller.scanRecognition.isCurrent(generation) else { return }
                 controller.scanRecognition.finish(generation)
                 if let error = result.error {
+                    appLog("Thumbnail OCR: failed (\(error.localizedDescription))", level: .warning)
                     controller.showRecognitionError(error.localizedDescription)
                     return
                 }

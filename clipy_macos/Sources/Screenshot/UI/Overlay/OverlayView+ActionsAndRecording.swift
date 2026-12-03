@@ -803,7 +803,10 @@ extension OverlayView {
         alert.alertStyle = .warning
         alert.addButton(withTitle: L("Open Settings"))
         alert.addButton(withTitle: L("Cancel"))
-        let response = alert.runModal()
+        let originalLevel = window?.level
+        window?.level = .normal
+        let response = AppWindowPresentation.runModal(alert)
+        if let originalLevel { window?.level = originalLevel }
         if response == .alertFirstButtonReturn {
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
                 NSWorkspace.shared.open(url)
@@ -981,7 +984,7 @@ extension OverlayView {
                 // Temporarily lower window level so the alert is visible
                 let originalLevel = window?.level ?? .statusBar
                 window?.level = .normal
-                let response = alert.runModal()
+                let response = AppWindowPresentation.runModal(alert)
                 window?.level = originalLevel
                 if response == .alertFirstButtonReturn {
                     overlayDelegate?.overlayViewDidRequestUpload()
@@ -1662,7 +1665,10 @@ extension OverlayView {
         alert.alertStyle = .warning
         alert.addButton(withTitle: L("Open Settings"))
         alert.addButton(withTitle: L("Cancel"))
-        let response = alert.runModal()
+        let originalLevel = window?.level
+        window?.level = .normal
+        let response = AppWindowPresentation.runModal(alert)
+        if let originalLevel { window?.level = originalLevel }
         if response == .alertFirstButtonReturn {
             if let url = URL(
                 string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"

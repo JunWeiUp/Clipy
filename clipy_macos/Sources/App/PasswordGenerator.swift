@@ -1,7 +1,13 @@
 import Foundation
 
-/// 随机密码生成选项
-struct PasswordOptions: Equatable {
+extension Notification.Name {
+    static let passwordOptionsDidChange = Notification.Name("passwordOptionsDidChange")
+}
+
+/// 随机密码生成选项（与主窗口「工具 › 生成密码」持久化同步）
+struct PasswordOptions: Equatable, Codable {
+    static let lengthRange = 8...64
+
     var length: Int = 8
     var useLowercase = true
     var useUppercase = true
@@ -9,6 +15,33 @@ struct PasswordOptions: Equatable {
     var useSymbols = true
     /// 排除肉眼易混淆的字符（Il1|O0o）
     var excludeAmbiguous = false
+
+    func clamped() -> PasswordOptions {
+        var copy = self
+        copy.length = min(Self.lengthRange.upperBound, max(Self.lengthRange.lowerBound, length))
+        return copy
+    }
+
+    /// 供片段快捷悬浮窗和菜单提示显示的简短偏好摘要。
+    func summary(chinese: Bool) -> String {
+        let normalized = clamped()
+        var parts: [String] = []
+        if normalized.useUppercase { parts.append("A-Z") }
+        if normalized.useLowercase { parts.append("a-z") }
+        if normalized.useDigits { parts.append("0-9") }
+        if normalized.useSymbols { parts.append("!@#") }
+        let charset = parts.isEmpty
+            ? (chinese ? "默认字符集" : "Default charset")
+            : parts.joined(separator: " ")
+        var segments = [
+            chinese ? "\(normalized.length) 位" : "\(normalized.length) chars",
+            charset,
+        ]
+        if normalized.excludeAmbiguous {
+            segments.append(chinese ? "排除易混淆" : "No ambiguous")
+        }
+        return segments.joined(separator: " · ")
+    }
 
     static let lowercase = Array("abcdefghijklmnopqrstuvwxyz")
     static let uppercase = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
@@ -61,6 +94,26 @@ enum PasswordStrength {
     case weak, fair, strong, veryStrong
 }
 
+/// 随机密码生成偏好持久化存储（UserDefaults）。
+enum PasswordOptionsStore {
+    static let defaultsKey = "passwordGeneratorOptions"
+
+    static func load(from defaults: UserDefaults = .standard) -> PasswordOptions {
+        guard let data = defaults.data(forKey: defaultsKey),
+              let decoded = try? JSONDecoder().decode(PasswordOptions.self, from: data) else {
+            return PasswordOptions()
+        }
+        return decoded.clamped()
+    }
+
+    static func save(_ options: PasswordOptions, to defaults: UserDefaults = .standard) {
+        let normalized = options.clamped()
+        if let data = try? JSONEncoder().encode(normalized) {
+            defaults.set(data, forKey: defaultsKey)
+        }
+    }
+}
+
 /// 基于 SecRandomCopyBytes 的加密安全随机密码生成器
 enum PasswordGenerator {
     static func generate(options: PasswordOptions) -> String? {
@@ -82,6 +135,19 @@ enum PasswordGenerator {
         }
         chars.shuffleSecure()
         return String(chars)
+    }
+
+    /// 一键快捷生成：优先严格按已保存偏好生成；若用户关闭了全部字符集，回退为保留当前长度与易混淆设置的默认字符集，确保点击必得有效密码。
+    static func generateQuick(options: PasswordOptions) -> String {
+        let normalized = options.clamped()
+        if let password = generate(options: normalized) {
+            return password
+        }
+        let fallback = PasswordOptions(
+            length: normalized.length,
+            excludeAmbiguous: normalized.excludeAmbiguous
+        )
+        return generate(options: fallback) ?? ""
     }
 }
 
