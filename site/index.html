@@ -1,0 +1,1126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Clipy — Open-Source Clipboard Sync, LAN File Transfer &amp; Android Notifications for Mac, Android &amp; Windows</title>
+  <meta name="description" content="Local-first, open-source clipboard manager, encrypted LAN clipboard sync, 1 GiB file transfer, Android notification mirroring, and screenshot OCR for macOS, Android & Windows. No cloud account or subscription." />
+  <meta name="keywords" content="Clipy, Mac Android clipboard sync, local-first clipboard manager, KDE Connect alternative macOS, LocalSend alternative, open source macOS screenshot OCR, LAN file transfer, Android notifications on Mac" />
+  <link rel="canonical" href="https://junweiup.github.io/Clipy/" />
+  <link rel="icon" type="image/png" href="./Logo.png" />
+
+  <!-- Open Graph / Twitter -->
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://junweiup.github.io/Clipy/" />
+  <meta property="og:title" content="Clipy — Local-First Clipboard Sync, File Transfer &amp; Screenshots for Mac, Android &amp; Windows" />
+  <meta property="og:description" content="Open-source clipboard history, AES-GCM LAN sync, 1 GiB file transfer, Android notification mirroring, and screenshot OCR. No cloud account, no subscription." />
+  <meta property="og:image" content="https://junweiup.github.io/Clipy/res/readme/social-preview.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Clipy — Local-First Cross-Platform Clipboard &amp; File Sync" />
+  <meta name="twitter:description" content="Native Swift/AppKit on macOS + Flutter on Android & Windows. Free, open source, local-first." />
+  <meta name="twitter:image" content="https://junweiup.github.io/Clipy/res/readme/social-preview.png" />
+
+  <!-- Structured Data for Google & AI Search -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Clipy",
+    "alternateName": "JunWeiUp Clipy",
+    "applicationCategory": "UtilitiesApplication",
+    "operatingSystem": "macOS 13+, Android 8.0+, Windows 10/11",
+    "softwareVersion": "1.0.48",
+    "url": "https://junweiup.github.io/Clipy/",
+    "downloadUrl": "https://github.com/JunWeiUp/Clipy/releases/latest",
+    "codeRepository": "https://github.com/JunWeiUp/Clipy",
+    "license": "https://github.com/JunWeiUp/Clipy/blob/main/LICENSE",
+    "isAccessibleForFree": true,
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    },
+    "description": "Open-source, local-first clipboard sync, LAN file transfer (up to 1 GiB), Android notification mirroring on Mac, screenshots, annotation, and offline OCR for macOS, Android, and Windows."
+  }
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {
+        "@type": "Question",
+        "name": "How is JunWeiUp/Clipy different from the legacy Clipy/Clipy macOS app?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "The original Clipy/Clipy is a macOS-only clipboard manager that has been archived for years. JunWeiUp/Clipy is an actively maintained, cross-platform workspace written in Swift/AppKit and Flutter that adds encrypted LAN clipboard sync across Mac, Android, and Windows, 1 GiB file transfer, Android notification mirroring, screenshots with OCR, and optional self-hosted internet relay."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Does Clipy require a cloud account or subscription?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "No. Clipy is 100% free, open source, and local-first. Clipboard history and LAN sync stay directly on your devices over your trusted Wi-Fi network without any third-party cloud server."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Can Clipy sync outside my local Wi-Fi network?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Yes. While LAN sync works out of the box with zero setup, you can optionally connect to a self-hosted common-relay server for end-to-end encrypted syncing over the internet."
+        }
+      }
+    ]
+  }
+  </script>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
+  <style>
+    :root {
+      --bg: #F8F8F6;
+      --surface: #FFFFFF;
+      --surface-subtle: #F2F2EE;
+      --ink: #141413;
+      --ink-secondary: #52524E;
+      --ink-muted: #7A7A74;
+      --border: #E5E5DF;
+      --border-strong: #D2D2CA;
+      --accent: #1262F3;
+      --accent-hover: #0D4EC7;
+      --accent-soft: rgba(18, 98, 243, 0.08);
+      --ok: #15803D;
+      --ok-soft: rgba(21, 128, 61, 0.10);
+      --shadow-sm: 0 1px 2px rgba(20, 20, 19, 0.04);
+      --shadow-md: 0 12px 32px rgba(20, 20, 19, 0.07), 0 2px 6px rgba(20, 20, 19, 0.04);
+      --radius: 14px;
+      --radius-sm: 9px;
+      --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+      --font-serif: 'Instrument Serif', Georgia, 'Songti SC', serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+      --max-w: 1100px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0D0E10;
+        --surface: #15171B;
+        --surface-subtle: #1C1F24;
+        --ink: #F4F4F1;
+        --ink-secondary: #B2B4BC;
+        --ink-muted: #82858F;
+        --border: #262930;
+        --border-strong: #353944;
+        --accent: #4D8EFF;
+        --accent-hover: #6BA2FF;
+        --accent-soft: rgba(77, 142, 255, 0.14);
+        --ok: #4ADE80;
+        --ok-soft: rgba(74, 222, 128, 0.12);
+        --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+        --shadow-md: 0 18px 42px rgba(0, 0, 0, 0.45);
+      }
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      background-image: radial-gradient(rgba(18, 98, 243, 0.055) 1px, transparent 1px);
+      background-size: 28px 28px;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    img { max-width: 100%; display: block; }
+
+    .container {
+      width: 100%;
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: color-mix(in srgb, var(--bg) 82%, transparent);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      height: 62px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+    }
+    .brand img {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      box-shadow: var(--shadow-sm);
+    }
+    .brand-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 14px;
+      color: var(--ink-secondary);
+    }
+    .nav-links a:hover { color: var(--ink); }
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      cursor: pointer;
+      transition: transform 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+    }
+    .btn:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-1px);
+    }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #FFFFFF;
+    }
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    .btn-lg {
+      padding: 11px 18px;
+      font-size: 14.5px;
+      border-radius: 11px;
+    }
+    .lang-toggle {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 6px 10px;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 64px 0 48px;
+    }
+    .hero-top {
+      max-width: 780px;
+      margin: 0 auto;
+      text-align: center;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink-secondary);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 5px 12px;
+      border-radius: 999px;
+      box-shadow: var(--shadow-sm);
+      margin-bottom: 22px;
+    }
+    .pill-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ok);
+      box-shadow: 0 0 0 3px var(--ok-soft);
+    }
+    h1 {
+      font-size: clamp(36px, 5.4vw, 58px);
+      line-height: 1.08;
+      letter-spacing: -0.035em;
+      font-weight: 700;
+      margin-bottom: 18px;
+    }
+    h1 em {
+      font-family: var(--font-serif);
+      font-style: italic;
+      font-weight: 400;
+      color: var(--accent);
+      font-size: 1.08em;
+      letter-spacing: -0.01em;
+    }
+    .hero-sub {
+      font-size: clamp(15.5px, 1.8vw, 18px);
+      color: var(--ink-secondary);
+      max-width: 640px;
+      margin: 0 auto 28px;
+      line-height: 1.65;
+    }
+    .hero-cta {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .brew-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      max-width: 100%;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px 8px 14px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+      box-shadow: var(--shadow-sm);
+      margin-bottom: 12px;
+    }
+    .brew-bar code {
+      overflow-x: auto;
+      white-space: nowrap;
+      scrollbar-width: none;
+    }
+    .brew-bar .prompt { color: var(--accent); user-select: none; }
+    .copy-btn {
+      flex-shrink: 0;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--ink);
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--border-strong); }
+    .platform-note {
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    .stage {
+      margin-top: 38px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 12px;
+      box-shadow: var(--shadow-md);
+    }
+    .stage-chrome {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 6px 10px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+    .traffic-lights {
+      display: flex;
+      gap: 6px;
+    }
+    .traffic-lights span {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--border-strong);
+    }
+    .stage img {
+      width: 100%;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+    }
+
+    /* Sections */
+    section {
+      padding: 56px 0;
+    }
+    .section-head {
+      max-width: 640px;
+      margin-bottom: 30px;
+    }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+      margin-bottom: 8px;
+    }
+    h2 {
+      font-size: clamp(24px, 3.2vw, 34px);
+      line-height: 1.18;
+      letter-spacing: -0.03em;
+      margin-bottom: 10px;
+    }
+    .section-desc {
+      color: var(--ink-secondary);
+      font-size: 15px;
+    }
+
+    /* Bento Features */
+    .bento {
+      display: grid;
+      grid-template-columns: repeat(12, 1fr);
+      gap: 16px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .span-7 { grid-column: span 7; }
+    .span-5 { grid-column: span 5; }
+    .span-6 { grid-column: span 6; }
+    .span-4 { grid-column: span 4; }
+    .span-12 { grid-column: span 12; }
+
+    .card-kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      margin-bottom: 8px;
+    }
+    .card h3 {
+      font-size: 18px;
+      letter-spacing: -0.02em;
+      margin-bottom: 6px;
+    }
+    .card p {
+      font-size: 14px;
+      color: var(--ink-secondary);
+    }
+    .shot {
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      overflow: hidden;
+      background: var(--surface-subtle);
+    }
+    .shot img {
+      width: 100%;
+      height: auto;
+    }
+    .android-trio {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }
+    .android-trio img {
+      border-radius: 10px;
+      border: 1px solid var(--border);
+    }
+    .kbd-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .kbd-chip {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      padding: 3px 8px;
+      border-radius: 6px;
+      color: var(--ink-secondary);
+    }
+
+    /* Tables */
+    .table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow-x: auto;
+      box-shadow: var(--shadow-sm);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+      min-width: 640px;
+    }
+    th, td {
+      padding: 13px 16px;
+      text-align: center;
+      border-bottom: 1px solid var(--border);
+    }
+    th:first-child, td:first-child {
+      text-align: left;
+      font-weight: 500;
+    }
+    thead th {
+      font-size: 13px;
+      font-weight: 700;
+      background: var(--surface-subtle);
+      color: var(--ink);
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    .col-clipy {
+      background: var(--accent-soft);
+      font-weight: 700;
+      color: var(--accent);
+    }
+    .yes { color: var(--ok); font-weight: 700; }
+    .no { color: var(--ink-muted); }
+
+    /* Steps */
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+    }
+    .step-num {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 12px;
+    }
+
+    /* FAQ */
+    .faq-list {
+      display: grid;
+      gap: 10px;
+      max-width: 820px;
+    }
+    details {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 20px;
+      box-shadow: var(--shadow-sm);
+    }
+    summary {
+      font-weight: 600;
+      font-size: 15px;
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    summary::-webkit-details-marker { display: none; }
+    summary::after {
+      content: '+';
+      font-family: var(--font-mono);
+      font-size: 18px;
+      color: var(--ink-muted);
+      transition: transform 0.15s ease;
+    }
+    details[open] summary::after {
+      content: '−';
+      color: var(--accent);
+    }
+    details p {
+      margin-top: 10px;
+      font-size: 14px;
+      color: var(--ink-secondary);
+      line-height: 1.65;
+    }
+    details a {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    /* CTA Footer */
+    .cta-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 36px 28px;
+      text-align: center;
+      box-shadow: var(--shadow-md);
+    }
+    .cta-box h2 { margin-bottom: 10px; }
+    .cta-box p {
+      color: var(--ink-secondary);
+      max-width: 540px;
+      margin: 0 auto 22px;
+      font-size: 15px;
+    }
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 28px 0 42px;
+      margin-top: 40px;
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 14px;
+      align-items: center;
+    }
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+    .footer-links a:hover { color: var(--ink); }
+
+    /* Bilingual toggle */
+    [data-lang="zh"] { display: none; }
+    html.lang-zh [data-lang="en"] { display: none; }
+    html.lang-zh [data-lang="zh"] { display: revert; }
+
+    @media (max-width: 860px) {
+      .nav-links { display: none; }
+      .span-7, .span-5, .span-6, .span-4 { grid-column: span 12; }
+      .steps { grid-template-columns: 1fr; }
+      .hero { padding-top: 40px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav-inner">
+      <a class="brand" href="#top">
+        <img src="./Logo.png" alt="Clipy logo" />
+        <span>Clipy</span>
+        <span class="brand-tag">v1.0.48</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features"><span data-lang="en">Features</span><span data-lang="zh">核心功能</span></a>
+        <a href="#compare"><span data-lang="en">Compare</span><span data-lang="zh">方案对比</span></a>
+        <a href="#platforms"><span data-lang="en">Platforms</span><span data-lang="zh">平台支持</span></a>
+        <a href="#faq">FAQ</a>
+      </nav>
+      <div class="nav-actions">
+        <button class="btn lang-toggle" id="langBtn" type="button" aria-label="Switch language">中文</button>
+        <a class="btn" href="https://github.com/JunWeiUp/Clipy" target="_blank" rel="noopener">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+          <span>GitHub</span>
+        </a>
+        <a class="btn btn-primary" href="https://github.com/JunWeiUp/Clipy/releases/latest" target="_blank" rel="noopener">
+          <span data-lang="en">Download</span><span data-lang="zh">下载</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-top">
+          <div class="pill">
+            <span class="pill-dot"></span>
+            <span data-lang="en">Open-source · Native Swift/AppKit on macOS · Flutter on Android &amp; Windows</span>
+            <span data-lang="zh">开源免费 · macOS 原生 Swift/AppKit · Android / Windows Flutter</span>
+          </div>
+
+          <h1 data-lang="en">One <em>local-first</em> workspace for Mac, Android &amp; Windows.</h1>
+          <h1 data-lang="zh">一套<em>本地优先</em>的 Mac / Android / Windows 跨端效率工具。</h1>
+
+          <p class="hero-sub" data-lang="en">
+            Encrypted LAN clipboard sync, 1 GiB file transfer, Android notifications on your Mac, screenshots &amp; offline OCR — without a cloud account or subscription.
+          </p>
+          <p class="hero-sub" data-lang="zh">
+            把剪贴板历史、局域网加密同步、1 GiB 文件互传、安卓通知镜像与截图 OCR 整合在一起——无需云账号、无订阅、开源可控。
+          </p>
+
+          <div class="hero-cta">
+            <a class="btn btn-primary btn-lg" href="https://github.com/JunWeiUp/Clipy/releases/latest" target="_blank" rel="noopener">
+              <span data-lang="en">Download Latest Release (v1.0.48)</span>
+              <span data-lang="zh">下载最新版 (v1.0.48)</span>
+            </a>
+            <a class="btn btn-lg" href="https://github.com/JunWeiUp/Clipy" target="_blank" rel="noopener">
+              <span data-lang="en">Star on GitHub</span>
+              <span data-lang="zh">前往 GitHub 点 Star</span>
+            </a>
+          </div>
+
+          <div>
+            <div class="brew-bar">
+              <span class="prompt">$</span>
+              <code id="brewCmd">brew install --cask --no-quarantine junweiup/tap/clipy</code>
+              <button class="copy-btn" id="copyBrew" type="button">
+                <span data-lang="en">Copy</span><span data-lang="zh">复制</span>
+              </button>
+            </div>
+          </div>
+
+          <p class="platform-note" data-lang="en">macOS 13+ (Apple Silicon) · Windows 10/11 x64 · Android 8.0+ arm64 · Optional self-hosted relay</p>
+          <p class="platform-note" data-lang="zh">支持 macOS 13+ (Apple Silicon) · Windows 10/11 x64 · Android 8.0+ arm64 · 可选自建公网中继</p>
+        </div>
+
+        <div class="stage">
+          <div class="stage-chrome">
+            <div class="traffic-lights"><span></span><span></span><span></span></div>
+            <span>Clipy · Local-First Encrypted Sync</span>
+            <span>AES-GCM / LAN v3</span>
+          </div>
+          <img src="./res/readme/demo.webp" alt="Clipy overview: clipboard history, LAN sync, file transfer, Android notifications, screenshots and OCR" loading="eager" />
+        </div>
+      </div>
+    </section>
+
+    <!-- Features Bento -->
+    <section id="features">
+      <div class="container">
+        <div class="section-head">
+          <div class="eyebrow" data-lang="en">Capabilities</div>
+          <div class="eyebrow" data-lang="zh">核心能力</div>
+          <h2 data-lang="en">Replace four separate utilities with one native app.</h2>
+          <h2 data-lang="zh">用一套轻量工具，替代四五个零散软件。</h2>
+          <p class="section-desc" data-lang="en">
+            Built for people pairing a Mac with an Android phone or Windows PC who want Apple-Ecosystem-like continuity over their own Wi-Fi.
+          </p>
+          <p class="section-desc" data-lang="zh">
+            专为「Mac + 安卓手机 / Windows 电脑」双持用户打造，在局域网内直接实现接近原生生态的跨端联动。
+          </p>
+        </div>
+
+        <div class="bento">
+          <!-- Card 1: LAN Sync & File Transfer -->
+          <article class="card span-7">
+            <div>
+              <div class="card-kicker">01 · ENCRYPTED LAN SYNC &amp; FILE TRANSFER</div>
+              <h3 data-lang="en">Instant clipboard sync &amp; 1 GiB file transfer</h3>
+              <h3 data-lang="zh">局域网剪贴板秒同步 &amp; 1 GiB 文件互传</h3>
+              <p data-lang="en">
+                Auto-discovers devices on the same Wi-Fi with AES-GCM encryption, delivery ACKs, and offline queues. Send files up to 1 GiB or whole folders (Mac-to-Mac), plus optional self-hosted internet relay via <code>common-relay</code>.
+              </p>
+              <p data-lang="zh">
+                同一 Wi-Fi 下自动发现设备，AES-GCM 加密传输并带回执与离线队列。支持单文件最大 1 GiB 与文件夹传输，离家也可接入自建 <code>common-relay</code> 跨网中继。
+              </p>
+            </div>
+            <div class="shot">
+              <img data-lang="en" src="./res/screenshots/macos-devices-en.webp" alt="Clipy devices page showing LAN discovery and file transfer" loading="lazy" />
+              <img data-lang="zh" src="./res/screenshots/macos-devices-zh.webp" alt="Clipy 设备管理与局域网文件传输界面" loading="lazy" />
+            </div>
+          </article>
+
+          <!-- Card 2: Android Notifications -->
+          <article class="card span-5">
+            <div>
+              <div class="card-kicker">02 · NOTIFICATION MIRRORING</div>
+              <h3 data-lang="en">Android notifications on your Mac</h3>
+              <h3 data-lang="zh">安卓通知实时镜像到 Mac</h3>
+              <p data-lang="en">
+                Forward selected Android apps to your Mac desktop — read verification codes and messages without picking up your phone, with two-way dismissal sync.
+              </p>
+              <p data-lang="zh">
+                按应用筛选转发安卓通知到 Mac，验证码和重要提醒抬眼即看，支持双向已读清除。
+              </p>
+            </div>
+            <div class="shot">
+              <img data-lang="en" src="./res/screenshots/macos-notifications-en.webp" alt="Android notifications mirrored on macOS" loading="lazy" />
+              <img data-lang="zh" src="./res/screenshots/macos-notifications-zh.webp" alt="Mac 上查看镜像的安卓通知" loading="lazy" />
+            </div>
+          </article>
+
+          <!-- Card 3: Clipboard History & Snippets -->
+          <article class="card span-6">
+            <div>
+              <div class="card-kicker">03 · CLIPBOARD HISTORY &amp; SNIPPETS</div>
+              <h3 data-lang="en">Searchable history &amp; snippet library</h3>
+              <h3 data-lang="zh">全格式剪贴板历史与常用片段</h3>
+              <p data-lang="en">
+                Keeps text, RTF, HTML, PDF, images, and files with regex search, app/date filters, app exclusions, and per-snippet global hotkeys.
+              </p>
+              <p data-lang="zh">
+                记录文本、富文本、图片、PDF 与文件，支持正则搜索、按应用/日期筛选、排除敏感应用，以及全局快捷键粘贴常用片段。
+              </p>
+              <div class="kbd-row">
+                <span class="kbd-chip">⇧ ⌘ F Search</span>
+                <span class="kbd-chip">⌥ ⌘ 1–6 Tabs</span>
+                <span class="kbd-chip">XML Import/Export</span>
+              </div>
+            </div>
+            <div class="shot">
+              <img data-lang="en" src="./res/screenshots/macos-history-en.webp" alt="macOS clipboard history window" loading="lazy" />
+              <img data-lang="zh" src="./res/screenshots/macos-history-zh.webp" alt="macOS 剪贴板历史窗口" loading="lazy" />
+            </div>
+          </article>
+
+          <!-- Card 4: Screenshots & OCR -->
+          <article class="card span-6">
+            <div>
+              <div class="card-kicker">04 · SCREENSHOTS, ANNOTATION &amp; OCR</div>
+              <h3 data-lang="en">18 annotation tools, recording &amp; on-device OCR</h3>
+              <h3 data-lang="zh">截图、18 种标注工具、录屏与离线 OCR</h3>
+              <p data-lang="en">
+                Region, window, scrolling capture, and MP4/GIF screen recording on macOS, with offline text &amp; QR recognition, auto-redact, and pin-to-screen.
+              </p>
+              <p data-lang="zh">
+                支持区域/窗口/滚动长截图与 MP4/GIF 录屏，内置离线文字与二维码识别、敏感信息打码、贴图置顶。
+              </p>
+              <div class="kbd-row">
+                <span class="kbd-chip">On-device OCR</span>
+                <span class="kbd-chip">QR Scan</span>
+                <span class="kbd-chip">MP4 / GIF</span>
+              </div>
+            </div>
+            <div class="shot">
+              <img data-lang="en" src="./res/screenshots/macos-capture-en.webp" alt="macOS screenshot capture with annotation toolbar" loading="lazy" />
+              <img data-lang="zh" src="./res/screenshots/macos-capture-zh.webp" alt="macOS 截图标注工具栏" loading="lazy" />
+            </div>
+          </article>
+
+          <!-- Card 5: Android Companion -->
+          <article class="card span-7">
+            <div>
+              <div class="card-kicker">05 · ANDROID &amp; WINDOWS COMPANION</div>
+              <h3 data-lang="en">Clean mobile &amp; desktop companion</h3>
+              <h3 data-lang="zh">清爽的 Android 与 Windows 客户端</h3>
+              <p data-lang="en">
+                Share text or photos from any Android app straight to your Mac, inspect synced clipboard history, forward notifications, and run quietly in the Windows system tray.
+              </p>
+              <p data-lang="zh">
+                在安卓任意应用里直接通过系统分享把图片和文件发给 Mac，浏览同步历史、管理通知转发；Windows 端静默驻留托盘、快捷键随呼随用。
+              </p>
+            </div>
+            <div class="android-trio">
+              <img src="./res/screenshots/android-history-en.webp" alt="Android clipboard history screen" loading="lazy" />
+              <img src="./res/screenshots/android-devices-en.webp" alt="Android devices screen" loading="lazy" />
+              <img src="./res/screenshots/android-settings-dark-en.webp" alt="Android dark mode settings" loading="lazy" />
+            </div>
+          </article>
+
+          <!-- Card 6: Built-in Mac Utilities -->
+          <article class="card span-5">
+            <div>
+              <div class="card-kicker">06 · DAILY MAC UTILITIES</div>
+              <h3 data-lang="en">Dictionary, vocabulary &amp; Keep Awake</h3>
+              <h3 data-lang="zh">划词词典、生词本与防休眠</h3>
+              <p data-lang="en">
+                Press <code>⌃⌥D</code> for instant EN ↔ ZH lookup and offline vocabulary tracking, or toggle Keep Awake to prevent sleep during long builds and presentations.
+              </p>
+              <p data-lang="zh">
+                按 <code>⌃⌥D</code> 随时中英查词与句译并沉淀离线生词本；一键开启 Keep Awake，构建或演示期间防止 Mac 休眠。
+              </p>
+            </div>
+            <div class="shot">
+              <img data-lang="en" src="./res/screenshots/macos-tools-en.webp" alt="Dictionary and vocabulary lookup on macOS" loading="lazy" />
+              <img data-lang="zh" src="./res/screenshots/macos-tools-zh.webp" alt="macOS 划词查词与生词本" loading="lazy" />
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Comparison Table -->
+    <section id="compare">
+      <div class="container">
+        <div class="section-head">
+          <div class="eyebrow" data-lang="en">Comparison</div>
+          <div class="eyebrow" data-lang="zh">横向对比</div>
+          <h2 data-lang="en">Why Clipy instead of juggling 4 tools?</h2>
+          <h2 data-lang="zh">相比常见开源/付费工具，Clipy 解决了什么？</h2>
+          <p class="section-desc" data-lang="en">
+            Looking for a free, open-source alternative to KDE Connect, LocalSend, Maccy, or CleanShot X on macOS + Android? Here is how Clipy compares.
+          </p>
+          <p class="section-desc" data-lang="zh">
+            如果你不想在 Mac 上同时维护 Maccy + LocalSend + KDE Connect + 截图工具，可以直接对比核心能力覆盖面。
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th><span data-lang="en">Feature</span><span data-lang="zh">功能</span></th>
+                <th class="col-clipy">Clipy</th>
+                <th>Maccy</th>
+                <th>LocalSend</th>
+                <th>KDE Connect</th>
+                <th>CleanShot X</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span data-lang="en">Clipboard history &amp; snippets (Mac)</span><span data-lang="zh">剪贴板历史与片段库 (Mac)</span></td>
+                <td class="col-clipy yes">✓</td>
+                <td class="yes">✓</td>
+                <td class="no">—</td>
+                <td class="no">—</td>
+                <td class="no">—</td>
+              </tr>
+              <tr>
+                <td><span data-lang="en">Cross-device LAN clipboard sync</span><span data-lang="zh">跨端局域网剪贴板同步</span></td>
+                <td class="col-clipy yes">✓</td>
+                <td class="no">—</td>
+                <td class="no">—</td>
+                <td class="yes">✓</td>
+                <td class="no">—</td>
+              </tr>
+              <tr>
+                <td><span data-lang="en">LAN file transfer (up to 1 GiB)</span><span data-lang="zh">局域网大文件互传 (最高 1 GiB)</span></td>
+                <td class="col-clipy yes">✓</td>
+                <td class="no">—</td>
+                <td class="yes">✓</td>
+                <td class="yes">✓</td>
+                <td class="no">—</td>
+              </tr>
+              <tr>
+                <td><span data-lang="en">Android notifications on Mac</span><span data-lang="zh">安卓通知镜像到 Mac</span></td>
+                <td class="col-clipy yes">✓</td>
+                <td class="no">—</td>
+                <td class="no">—</td>
+                <td class="yes">✓</td>
+                <td class="no">—</td>
+              </tr>
+              <tr>
+                <td><span data-lang="en">Screenshots, annotation, OCR &amp; recording</span><span data-lang="zh">截图、标注、离线 OCR 与录屏</span></td>
+                <td class="col-clipy yes">✓</td>
+                <td class="no">—</td>
+                <td class="no">—</td>
+                <td class="no">—</td>
+                <td class="yes">✓</td>
+              </tr>
+              <tr>
+                <td><span data-lang="en">Open source &amp; no cloud account</span><span data-lang="zh">开源免费 &amp; 无需云账号</span></td>
+                <td class="col-clipy yes">✓</td>
+                <td class="yes">✓</td>
+                <td class="yes">✓</td>
+                <td class="yes">✓</td>
+                <td class="no">—</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Platforms & Get Started -->
+    <section id="platforms">
+      <div class="container">
+        <div class="section-head">
+          <div class="eyebrow" data-lang="en">Get Started</div>
+          <div class="eyebrow" data-lang="zh">三步上手</div>
+          <h2 data-lang="en">Up and syncing in under a minute.</h2>
+          <h2 data-lang="zh">一分钟内完成多端连接。</h2>
+        </div>
+
+        <div class="steps">
+          <div class="card">
+            <div>
+              <div class="step-num">1</div>
+              <h3 data-lang="en">Install on your devices</h3>
+              <h3 data-lang="zh">安装对应端安装包</h3>
+              <p data-lang="en">Install via Homebrew on macOS (or drag the ZIP app to Applications), install the arm64 APK on Android, or extract the Windows x64 ZIP.</p>
+              <p data-lang="zh">macOS 推荐用 Homebrew 安装（或解压 ZIP 拖入应用程序），Android 直接装 arm64 APK，Windows 解压即用。</p>
+            </div>
+          </div>
+          <div class="card">
+            <div>
+              <div class="step-num">2</div>
+              <h3 data-lang="en">Join the same Wi-Fi</h3>
+              <h3 data-lang="zh">连入同一局域网</h3>
+              <p data-lang="en">Put your Mac, Android phone, and Windows PC on the same trusted Wi-Fi network and tap refresh in Devices — no pairing code required on LAN.</p>
+              <p data-lang="zh">让设备处于同一可信 Wi-Fi，在设备页点一下刷新即可自动发现，局域网内免繁琐配对。</p>
+            </div>
+          </div>
+          <div class="card">
+            <div>
+              <div class="step-num">3</div>
+              <h3 data-lang="en">Copy, drop &amp; capture</h3>
+              <h3 data-lang="zh">复制、互传、截图即用</h3>
+              <p data-lang="en">Press <code>⇧⌘F</code> on Mac to search clipboard history, send files from Android Share Sheet, or add a self-hosted relay when away from home.</p>
+              <p data-lang="zh">Mac 按 <code>⇧⌘F</code> 秒搜剪贴板，安卓系统分享直传文件，需要公网同步时再按需接入自建中继。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- FAQ -->
+    <section id="faq">
+      <div class="container">
+        <div class="section-head">
+          <div class="eyebrow">FAQ</div>
+          <h2 data-lang="en">Common questions</h2>
+          <h2 data-lang="zh">常见问题</h2>
+        </div>
+
+        <div class="faq-list">
+          <details open>
+            <summary>
+              <span data-lang="en">How is this different from the legacy Clipy/Clipy app for macOS?</span>
+              <span data-lang="zh">这和以前那个只支持 macOS 的老牌 Clipy/Clipy 有什么区别？</span>
+            </summary>
+            <p data-lang="en">
+              The legacy <code>Clipy/Clipy</code> project is macOS-only and has been unmaintained for years. <strong>JunWeiUp/Clipy</strong> is a modern, actively maintained rewrite in Swift/AppKit and Flutter that adds cross-platform LAN clipboard sync (Mac / Android / Windows), 1 GiB file transfer, Android notification mirroring, screenshots with OCR, and optional self-hosted internet relay.
+            </p>
+            <p data-lang="zh">
+              老牌 <code>Clipy/Clipy</code> 仅支持 macOS 且早已停止维护。<strong>JunWeiUp/Clipy</strong> 是基于 Swift/AppKit 与 Flutter 持续维护的跨端重制与扩展，除了 Mac 剪贴板历史与片段，还补齐了 Mac / Android / Windows 局域网加密同步、1 GiB 文件互传、安卓通知镜像、截图标注 OCR 与自建公网中继。
+            </p>
+          </details>
+
+          <details>
+            <summary>
+              <span data-lang="en">Why does macOS show a Gatekeeper warning on the ZIP download?</span>
+              <span data-lang="zh">为什么直接下载 macOS ZIP 打开时会提示“无法验证开发者”？</span>
+            </summary>
+            <p data-lang="en">
+              Open-source CI builds are ad-hoc signed without an Apple Developer notarization fee. The cleanest way to install on macOS is Homebrew: <code>brew install --cask --no-quarantine junweiup/tap/clipy</code>.
+            </p>
+            <p data-lang="zh">
+              公开 CI 构建采用开源 ad-hoc 签名，未经苹果付费公证。macOS 最省心的安装方式是直接运行：<code>brew install --cask --no-quarantine junweiup/tap/clipy</code>。
+            </p>
+          </details>
+
+          <details>
+            <summary>
+              <span data-lang="en">Is my clipboard data sent to any cloud server?</span>
+              <span data-lang="zh">我的剪贴板数据会上传到任何云服务器吗？</span>
+            </summary>
+            <p data-lang="en">
+              Never. Clipy is strictly local-first. LAN sync communicates directly between your devices over your trusted Wi-Fi with AES-GCM encryption. If you want sync over the internet, you can deploy your own open-source <a href="https://github.com/JunWeiUp/common-relay" target="_blank" rel="noopener">common-relay</a> server with end-to-end encryption. See <a href="https://github.com/JunWeiUp/Clipy/blob/main/SECURITY.md" target="_blank" rel="noopener">SECURITY.md</a> for the full threat model.
+            </p>
+            <p data-lang="zh">
+              不会。Clipy 坚持本地优先，局域网同步直接在你的设备间通过 AES-GCM 加密直连。如果需要在外网使用，可以自行部署开源的 <a href="https://github.com/JunWeiUp/common-relay" target="_blank" rel="noopener">common-relay</a> 端到端加密中继。完整安全边界见 <a href="https://github.com/JunWeiUp/Clipy/blob/main/SECURITY.md" target="_blank" rel="noopener">SECURITY.md</a>。
+            </p>
+          </details>
+
+          <details>
+            <summary>
+              <span data-lang="en">What open-source license does Clipy use?</span>
+              <span data-lang="zh">Clipy 采用什么开源协议？</span>
+            </summary>
+            <p data-lang="en">
+              Clipy-authored code is licensed under MIT. The macOS bundle incorporates modified <a href="https://github.com/sw33tLie/macshot" target="_blank" rel="noopener">macshot</a> screenshot code and is distributed under GPLv3; Android and Windows builds do not include it.
+            </p>
+            <p data-lang="zh">
+              Clipy 自有代码采用 MIT 协议；macOS 组合包因包含修改后的 <a href="https://github.com/sw33tLie/macshot" target="_blank" rel="noopener">macshot</a> 截图代码而按 GPLv3 分发；Android 与 Windows 版本不包含该部分代码。
+            </p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom CTA -->
+    <section>
+      <div class="container">
+        <div class="cta-box">
+          <h2 data-lang="en">Ready to link your Mac, Android &amp; Windows?</h2>
+          <h2 data-lang="zh">准备好打通你的 Mac、Android 和 Windows 了吗？</h2>
+          <p data-lang="en">Free, open source, and local-first. Grab the latest release or star the repository to follow updates.</p>
+          <p data-lang="zh">免费、开源、本地优先。立即下载最新版，或去 GitHub 点个 Star 关注后续更新。</p>
+          <div class="hero-cta" style="margin-bottom:0">
+            <a class="btn btn-primary btn-lg" href="https://github.com/JunWeiUp/Clipy/releases/latest" target="_blank" rel="noopener">
+              <span data-lang="en">Download v1.0.48</span><span data-lang="zh">下载 v1.0.48</span>
+            </a>
+            <a class="btn btn-lg" href="https://github.com/JunWeiUp/Clipy" target="_blank" rel="noopener">
+              <span data-lang="en">View Source on GitHub</span><span data-lang="zh">查看 GitHub 源码</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>© 2026 JunWeiUp/Clipy · MIT &amp; GPLv3 (macOS bundle)</div>
+      <div class="footer-links">
+        <a href="https://github.com/JunWeiUp/Clipy" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/JunWeiUp/Clipy/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/JunWeiUp/Clipy/issues" target="_blank" rel="noopener">Issues</a>
+        <a href="https://github.com/JunWeiUp/Clipy/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+        <a href="https://github.com/JunWeiUp/common-relay" target="_blank" rel="noopener">common-relay</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const langBtn = document.getElementById('langBtn');
+      const copyBtn = document.getElementById('copyBrew');
+      const brewCmd = document.getElementById('brewCmd').textContent;
+
+      function applyLang(lang) {
+        const isZh = lang === 'zh';
+        root.classList.toggle('lang-zh', isZh);
+        root.lang = isZh ? 'zh-CN' : 'en';
+        langBtn.textContent = isZh ? 'EN' : '中文';
+        try { localStorage.setItem('clipy-lang', lang); } catch (_) {}
+      }
+
+      const params = new URLSearchParams(location.search);
+      const saved = (() => { try { return localStorage.getItem('clipy-lang'); } catch (_) { return null; } })();
+      const initial = params.get('lang') || saved || 'en';
+      applyLang(initial === 'zh' ? 'zh' : 'en');
+
+      langBtn.addEventListener('click', () => {
+        applyLang(root.classList.contains('lang-zh') ? 'en' : 'zh');
+      });
+
+      copyBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(brewCmd);
+          const isZh = root.classList.contains('lang-zh');
+          copyBtn.textContent = isZh ? '已复制' : 'Copied';
+          setTimeout(() => {
+            copyBtn.innerHTML = '<span data-lang="en">Copy</span><span data-lang="zh">复制</span>';
+          }, 1600);
+        } catch (_) {}
+      });
+    })();
+  </script>
+</body>
+</html>
