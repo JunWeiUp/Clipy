@@ -22,6 +22,7 @@ class TimerSetupActivity : Activity() {
     private val presetViews = mutableListOf<TextView>()
     private lateinit var startButton: Button
     private lateinit var wheel: TimerWheelPicker
+    private var pendingStartSeconds: Int? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -49,18 +50,37 @@ class TimerSetupActivity : Activity() {
         render()
 
         startButton.setOnClickListener {
+            val seconds = wheel.durationSeconds()
             // The finished alarm only rings if notifications are allowed;
-            // ask once here (no-op when already granted).
+            // wait for the permission dialog result before finishing.
             if (Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
                 PackageManager.PERMISSION_GRANTED
             ) {
+                pendingStartSeconds = seconds
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7)
+                return@setOnClickListener
             }
-            TimerWidgetProvider.start(this, wheel.durationSeconds())
+            TimerWidgetProvider.start(this, seconds)
             finish()
         }
         findViewById<View>(R.id.panel_root).setOnClickListener { finish() }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 7) {
+            val seconds = pendingStartSeconds ?: wheel.durationSeconds()
+            pendingStartSeconds = null
+            if (seconds > 0) {
+                TimerWidgetProvider.start(this, seconds)
+            }
+            finish()
+        }
     }
 
     private fun render() {

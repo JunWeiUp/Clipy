@@ -32,6 +32,7 @@ class ClipboardChangeListener(
 
     fun detach() {
         if (!attached) return
+        handler.removeCallbacksAndMessages(null)
         clipboard.removePrimaryClipChangedListener(listener)
         methodChannel = null
         attached = false

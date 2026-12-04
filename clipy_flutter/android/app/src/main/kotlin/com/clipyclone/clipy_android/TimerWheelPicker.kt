@@ -142,6 +142,7 @@ class TimerWheelPicker @JvmOverloads constructor(
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                if (activeColumn !in 0..2) return false
                 val dy = event.y - downY
                 if (abs(dy) > dp(4)) moved = true
                 pos[activeColumn] = startPos - dy / rowHeight
@@ -155,19 +156,38 @@ class TimerWheelPicker @JvmOverloads constructor(
                 return true
             }
             MotionEvent.ACTION_UP -> {
+                val col = activeColumn
+                activeColumn = -1
+                if (col !in 0..2) return false
                 if (!moved) {
-                    val tapped = (pos[activeColumn] +
+                    val tapped = (pos[col] +
                         (event.y - height / 2f) / rowHeight).roundToInt()
-                    animateTo(activeColumn, tapped.toFloat())
+                    animateTo(col, tapped.toFloat())
                 } else {
                     val flingRows = (velocity * 0.3f).coerceIn(-8f, 8f)
-                    animateTo(activeColumn, (pos[activeColumn] + flingRows).roundToInt().toFloat())
+                    animateTo(col, (pos[col] + flingRows).roundToInt().toFloat())
                 }
                 performClick()
                 return true
             }
+            MotionEvent.ACTION_CANCEL -> {
+                val col = activeColumn
+                activeColumn = -1
+                if (col in 0..2) {
+                    animateTo(col, pos[col].roundToInt().toFloat(), fast = true)
+                }
+                return true
+            }
         }
         return super.onTouchEvent(event)
+    }
+
+    override fun onDetachedFromWindow() {
+        for (i in animators.indices) {
+            animators[i]?.cancel()
+            animators[i] = null
+        }
+        super.onDetachedFromWindow()
     }
 
     override fun performClick(): Boolean = super.performClick()

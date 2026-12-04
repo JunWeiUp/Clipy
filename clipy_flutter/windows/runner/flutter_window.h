@@ -73,6 +73,7 @@ class FlutterWindow : public Win32Window {
   bool tray_version4_ = false;
   bool start_hidden_ = false;
   bool shutting_down_ = false;
+  HWND owned_hwnd_ = nullptr;
   WindowMode window_mode_ = WindowMode::kMain;
   bool window_transition_ = false;
   bool quick_panel_pinned_ = false;

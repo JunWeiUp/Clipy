@@ -33,8 +33,12 @@ class MainActivity: FlutterActivity() {
     private val NOTIFICATION_PERMISSION_REQUEST_CODE = 1002
     private val SYNC_CHANNEL_ID = "clipy_sync_foreground"
     private var clipboardChangeListener: ClipboardChangeListener? = null
+    private var openFolderChannel: MethodChannel? = null
+    private var permissionsChannel: MethodChannel? = null
+    private var clipboardMethodChannel: MethodChannel? = null
     private var notificationsMethodChannel: MethodChannel? = null
     private var shareChannel: MethodChannel? = null
+    private var attachedEngine: FlutterEngine? = null
     private var notificationFilePath: String? = null
     private val uiAttachHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var engineEvicted = false
@@ -85,48 +89,53 @@ class MainActivity: FlutterActivity() {
 
         // When Application skipped warm-start (sync off), cache this engine so
         // a later FGS start shares one isolate / :5566 bind.
+        attachedEngine = flutterEngine
         (application as? ClipyApplication)?.adoptEngineIfNeeded(flutterEngine)
         shareChannel = SharedFileInbox.attach(applicationContext, flutterEngine)
 
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
-            if (call.method == "openFolder") {
-                val path = call.argument<String>("path")
-                if (path != null) {
-                    openFolder(path, result)
+        openFolderChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).also { ch ->
+            ch.setMethodCallHandler { call, result ->
+                if (call.method == "openFolder") {
+                    val path = call.argument<String>("path")
+                    if (path != null) {
+                        openFolder(path, result)
+                    } else {
+                        result.error("INVALID_ARGUMENT", "Path is null", null)
+                    }
                 } else {
-                    result.error("INVALID_ARGUMENT", "Path is null", null)
+                    result.notImplemented()
                 }
-            } else {
-                result.notImplemented()
             }
         }
-        
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PERMISSIONS_CHANNEL).setMethodCallHandler { call, result ->
-            when (call.method) {
-                "requestStoragePermission" -> {
-                    requestStoragePermission()
-                    result.success(true)
-                }
-                "checkStoragePermission" -> {
-                    val hasPermission = checkStoragePermission()
-                    result.success(hasPermission)
-                }
-                "isBatteryOptimizationExempt" -> {
-                    result.success(isBatteryOptimizationExempt())
-                }
-                "requestBatteryOptimizationExemption" -> {
-                    requestBatteryOptimizationExemption()
-                    result.success(null)
-                }
-                "areNotificationsEnabled" -> {
-                    result.success(areNotificationsEnabled())
-                }
-                "requestNotificationPermission" -> {
-                    requestNotificationPermission()
-                    result.success(null)
-                }
-                else -> {
-                    result.notImplemented()
+
+        permissionsChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PERMISSIONS_CHANNEL).also { ch ->
+            ch.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "requestStoragePermission" -> {
+                        requestStoragePermission()
+                        result.success(true)
+                    }
+                    "checkStoragePermission" -> {
+                        val hasPermission = checkStoragePermission()
+                        result.success(hasPermission)
+                    }
+                    "isBatteryOptimizationExempt" -> {
+                        result.success(isBatteryOptimizationExempt())
+                    }
+                    "requestBatteryOptimizationExemption" -> {
+                        requestBatteryOptimizationExemption()
+                        result.success(null)
+                    }
+                    "areNotificationsEnabled" -> {
+                        result.success(areNotificationsEnabled())
+                    }
+                    "requestNotificationPermission" -> {
+                        requestNotificationPermission()
+                        result.success(null)
+                    }
+                    else -> {
+                        result.notImplemented()
+                    }
                 }
             }
         }
@@ -138,7 +147,8 @@ class MainActivity: FlutterActivity() {
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, NOTIFICATIONS_CHANNEL)
 
         val clipboardChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CLIPBOARD_CHANNEL)
-        clipboardChangeListener = ClipboardChangeListener(this)
+        clipboardMethodChannel = clipboardChannel
+        clipboardChangeListener = ClipboardChangeListener(applicationContext)
         clipboardChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "startMonitoring" -> {
@@ -229,12 +239,22 @@ class MainActivity: FlutterActivity() {
         uiAttachHandler.removeCallbacksAndMessages(null)
         shareChannel?.let { SharedFileInbox.detach(it) }
         shareChannel = null
-        // Keep NLS MethodChannel attached: after force-kill recovery the engine
-        // stays alive without Activity, and clearing here would send posts only
-        // into NativePendingPostStore until the UI opens again.
-        notificationsMethodChannel = null
+        openFolderChannel?.setMethodCallHandler(null)
+        openFolderChannel = null
+        permissionsChannel?.setMethodCallHandler(null)
+        permissionsChannel = null
         clipboardChangeListener?.detach()
         clipboardChangeListener = null
+        clipboardMethodChannel = null
+        // Restore headless handlers on the surviving cached engine so this
+        // destroyed Activity is never retained while NLS stays connected.
+        val app = application as? ClipyApplication
+        val engine = attachedEngine
+        attachedEngine = null
+        if (app != null && engine != null && !shouldDestroyEngineWithHost()) {
+            PlatformChannels.detachActivityHandlers(app, engine)
+        }
+        notificationsMethodChannel = null
         super.onDestroy()
         // Do not destroy the cached engine — FGS keeps sync alive.
     }

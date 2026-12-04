@@ -70,8 +70,11 @@ class TimerWidgetProvider : AppWidgetProvider() {
     override fun onDisabled(context: Context) {
         // Last instance removed: stop the countdown machinery. Prefs stay so
         // re-adding the widget restores the last configuration.
-        cancelFinishAlarm(context.applicationContext)
-        cancelFinishedNotification(context.applicationContext)
+        val app = context.applicationContext
+        TimerRinger.stop()
+        cancelFinishAlarm(app)
+        cancelRunningNotification(app)
+        cancelFinishedNotification(app)
     }
 
     companion object {
@@ -470,15 +473,8 @@ class TimerWidgetProvider : AppWidgetProvider() {
                 Locale.ROOT, "%02d:%02d:%02d",
                 durationSec / 3600, durationSec % 3600 / 60, durationSec % 60,
             )
-            val contentPI = PendingIntent.getActivity(
-                ctx,
-                6,
-                Intent(ctx, MainActivity::class.java),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            // Alarm-grade: full-screen alert over the lock screen. The sound
-            // itself is played by TimerRinger (channel ringtones are muted by
-            // some OEM ROMs); the notification is the visual anchor.
+            // Alarm-grade: full-screen alert over the lock screen. Tapping or
+            // dismissing the notification opens the stop alert or resets the ringer.
             val fullScreenPI = PendingIntent.getActivity(
                 ctx,
                 7,
@@ -492,8 +488,9 @@ class TimerWidgetProvider : AppWidgetProvider() {
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setOngoing(true)
-                .setAutoCancel(true)
-                .setContentIntent(contentPI)
+                .setAutoCancel(false)
+                .setContentIntent(fullScreenPI)
+                .setDeleteIntent(broadcastPI(ctx, ACTION_RESET, 8))
                 .setFullScreenIntent(fullScreenPI, true)
                 .addAction(
                     0,

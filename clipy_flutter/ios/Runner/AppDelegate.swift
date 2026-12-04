@@ -32,9 +32,15 @@ import UserNotifications
           }
           return
         }
-        guard call.method == "received", let args = call.arguments as? [String: Any],
-              let path = args["path"] as? String, FileManager.default.fileExists(atPath: path) else {
+        guard call.method == "received" else {
           result(FlutterMethodNotImplemented); return
+        }
+        guard let args = call.arguments as? [String: Any],
+              let path = args["path"] as? String else {
+          result(FlutterError(code: "INVALID_ARGUMENT", message: "Missing path", details: nil)); return
+        }
+        guard FileManager.default.fileExists(atPath: path) else {
+          result(FlutterError(code: "FILE_NOT_FOUND", message: path, details: nil)); return
         }
         let name = URL(fileURLWithPath: path).lastPathComponent
         let sender = args["sender"] as? String ?? ""
@@ -43,9 +49,10 @@ import UserNotifications
         content.title = chinese ? "已接收：\(name)" : "Received: \(name)"
         content.body = chinese ? "来自 \(sender) · 点击打开文件" : "From \(sender) · Tap to open file"
         content.sound = .default
-        // Store a Documents-relative path: the sandbox prefix can change on update.
+        // Store a Documents-relative path: resolve symlinks so /var vs /private/var always matches.
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let url = URL(fileURLWithPath: path).standardizedFileURL
+          .resolvingSymlinksInPath().standardizedFileURL
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
         guard url.path.hasPrefix(documents.path + "/") else { result(nil); return }
         content.userInfo = ["receivedFile": String(url.path.dropFirst(documents.path.count + 1))]
         center.add(UNNotificationRequest(identifier: "clipy.file." + UUID().uuidString, content: content, trigger: nil)) { error in
@@ -125,8 +132,10 @@ import UserNotifications
           return
         }
         let preview = UIDocumentInteractionController(url: URL(fileURLWithPath: path))
+        preview.delegate = self
         self?.documentController = preview
         let shown = preview.presentOptionsMenu(from: controller.view.bounds, in: controller.view, animated: true)
+        if !shown { self?.documentController = nil }
         result(shown)
       }
       let pasteChannel = FlutterMethodChannel(
@@ -162,8 +171,9 @@ import UserNotifications
   @objc private func openPendingReceivedFile() {
     guard let relative = pendingNotificationPath, let controller = activeViewController else { return }
     pendingNotificationPath = nil
-    let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].standardizedFileURL
-    let url = root.appendingPathComponent(relative).standardizedFileURL
+    let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+      .resolvingSymlinksInPath().standardizedFileURL
+    let url = root.appendingPathComponent(relative).resolvingSymlinksInPath().standardizedFileURL
     guard url.path.hasPrefix(root.path + "/") else { return }
     let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
     guard FileManager.default.fileExists(atPath: url.path) else {
@@ -273,6 +283,12 @@ extension AppDelegate: UIDocumentInteractionControllerDelegate {
     activeViewController ?? UIViewController()
   }
   func documentInteractionControllerDidEndPreview(_ controller: UIDocumentInteractionController) {
+    documentController = nil
+  }
+  func documentInteractionControllerDidDismissOptionsMenu(_ controller: UIDocumentInteractionController) {
+    documentController = nil
+  }
+  func documentInteractionControllerDidDismissOpenInMenu(_ controller: UIDocumentInteractionController) {
     documentController = nil
   }
 }

@@ -114,9 +114,13 @@ object SharedFileInbox {
                         val fileDirectory = File(directory, index.toString()).apply { mkdirs() }
                         var copied = 0L
                         try {
-                            // Never accept file:// paths that could expose this app's private files.
+                            // Never accept file:// paths or our own content providers (even with userinfo prefixes).
                             require(uri.scheme == "content")
-                            require(uri.authority != "${app.packageName}.fileprovider")
+                            val rawAuthority = uri.authority?.substringAfterLast('@').orEmpty()
+                            require(rawAuthority.isNotEmpty())
+                            require(rawAuthority != "${app.packageName}.fileprovider")
+                            val provider = app.packageManager.resolveContentProvider(rawAuthority, 0)
+                            require(provider?.packageName != app.packageName)
                             val available = StatFs(root(app).absolutePath).availableBytes - DISK_RESERVE
                             val file = File(fileDirectory, displayName(app, uri, index))
                             app.contentResolver.openInputStream(uri).use { input ->

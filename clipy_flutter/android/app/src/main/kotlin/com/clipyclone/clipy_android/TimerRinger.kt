@@ -5,6 +5,8 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -23,41 +25,64 @@ object TimerRinger {
     private const val TAG = "TimerRinger"
     private const val MAX_RING_SECONDS = 60
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val autoStopRunnable = Runnable { stop() }
+
     @Volatile private var player: MediaPlayer? = null
     @Volatile private var vibrator: Vibrator? = null
 
     val isRinging: Boolean
-        get() = player?.isPlaying == true
+        get() = try {
+            player?.isPlaying == true
+        } catch (_: IllegalStateException) {
+            false
+        }
 
+    @Synchronized
     fun start(context: Context) {
         stop()
+        var createdPlayer: MediaPlayer? = null
         try {
             val appContext = context.applicationContext
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            val mp = MediaPlayer()
-            player = mp
-            mp.setDataSource(appContext, uri)
-            mp.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build(),
-            )
-            mp.isLooping = true
-            mp.setOnCompletionListener {
-                // Looping media sometimes ends on OEM builds; re-kick it.
-                try {
-                    mp.prepare()
-                    mp.start()
-                } catch (e: Exception) {
-                    Log.w(TAG, "ring re-kick failed", e)
+            if (uri != null) {
+                val mp = MediaPlayer()
+                createdPlayer = mp
+                mp.setDataSource(appContext, uri)
+                mp.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                mp.isLooping = true
+                mp.setOnCompletionListener {
+                    // Looping media sometimes ends on OEM builds; seek back instead of prepare().
+                    try {
+                        if (player === mp) {
+                            mp.seekTo(0)
+                            mp.start()
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "ring re-kick failed", e)
+                    }
                 }
+                mp.setOnErrorListener { _, _, _ ->
+                    stop()
+                    true
+                }
+                mp.prepare()
+                mp.start()
+                player = mp
+                createdPlayer = null
             }
-            mp.prepare()
-            mp.start()
         } catch (e: Exception) {
             Log.w(TAG, "ringtone start failed", e)
+            try {
+                createdPlayer?.release()
+            } catch (_: Exception) {
+            }
         }
         try {
             val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -78,22 +103,28 @@ object TimerRinger {
         } catch (e: Exception) {
             Log.w(TAG, "vibrator start failed", e)
         }
+        mainHandler.removeCallbacks(autoStopRunnable)
+        mainHandler.postDelayed(autoStopRunnable, MAX_RING_SECONDS * 1000L)
     }
 
+    @Synchronized
     fun stop() {
+        mainHandler.removeCallbacks(autoStopRunnable)
+        val mp = player
+        player = null
         try {
-            player?.let {
+            mp?.let {
                 if (it.isPlaying) it.stop()
                 it.release()
             }
         } catch (e: Exception) {
             Log.w(TAG, "ringtone stop failed", e)
         }
-        player = null
+        val vib = vibrator
+        vibrator = null
         try {
-            vibrator?.cancel()
+            vib?.cancel()
         } catch (_: Exception) {
         }
-        vibrator = null
     }
 }

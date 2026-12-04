@@ -1,5 +1,6 @@
 package com.clipyclone.clipy_android
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.ComponentName
@@ -22,10 +23,12 @@ class ClipyNotificationListenerService : NotificationListenerService() {
         private const val MAX_PENDING_POSTED = 64
         private const val REBIND_RETRY_MS = 5_000L
 
+        @Volatile
         var instance: ClipyNotificationListenerService? = null
         @Volatile
         var listenerConnected: Boolean = false
             private set
+        @Volatile
         private var methodChannel: MethodChannel? = null
         private val mainHandler = Handler(Looper.getMainLooper())
         private val pendingPostedNotifications = ConcurrentLinkedQueue<Map<String, Any?>>()
@@ -67,25 +70,40 @@ class ClipyNotificationListenerService : NotificationListenerService() {
             val channel = methodChannel
             if (channel == null) {
                 // Flutter 引擎不可用（锁屏 / 进程被回收 / Activity 重建期间）。
-                // 落盘到独立 SQLite 缓冲库，Dart 启动后 drainAll 一次性拉走并清空。
-                // 内存队列仍保留作为 Activity 短暂重建的快速通道。
-                persistToNativeStore(data)
+                // 优先落盘到独立 SQLite 缓冲库（不重复入内存队列，避免双重投递）；
+                // 仅在 appContext 尚未就绪时降级使用内存队列。
+                if (appContext != null) {
+                    persistToNativeStore(data)
+                } else {
+                    enqueuePending(data)
+                }
                 Log.w(
                     TAG,
-                    "MethodChannel null; persisted pkg=${data["packageName"]} " +
-                        "(memQueue=${pendingPostedNotifications.size + 1})",
+                    "MethodChannel null; buffered pkg=${data["packageName"]}",
                 )
-                enqueuePending(data)
                 return@runOnMainThread
             }
-            // 热路径：channel 可用，直接投递给 Dart。
-            // 不落盘 native 表 —— Dart 侧 insertPendingSync 已负责持久化 + ack 清理。
+            // 热路径：channel 可用，带 Result 回调投递给 Dart；若 Dart 侧尚未就绪
+            // 或处理失败，自动落盘到 NativePendingPostStore，确保不丢通知。
             try {
-                channel.invokeMethod("onNotificationPosted", data)
+                channel.invokeMethod(
+                    "onNotificationPosted",
+                    data,
+                    object : MethodChannel.Result {
+                        override fun success(result: Any?) {}
+                        override fun error(code: String, message: String?, details: Any?) {
+                            Log.w(TAG, "onNotificationPosted Dart error ($code: $message); persisting")
+                            persistToNativeStore(data)
+                        }
+                        override fun notImplemented() {
+                            Log.w(TAG, "onNotificationPosted notImplemented; persisting")
+                            persistToNativeStore(data)
+                        }
+                    },
+                )
             } catch (e: Exception) {
-                Log.w(TAG, "invokeMethod failed; persisted + queueing", e)
+                Log.w(TAG, "invokeMethod failed; persisting", e)
                 persistToNativeStore(data)
-                enqueuePending(data)
             }
         }
     }
@@ -416,7 +434,17 @@ class ClipyNotificationListenerService : NotificationListenerService() {
             }
             val pendingIntent: PendingIntent? = sbn?.notification?.contentIntent
             if (pendingIntent != null) {
-                pendingIntent.send()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    @Suppress("DEPRECATION")
+                    val opts = ActivityOptions.makeBasic()
+                        .setPendingIntentBackgroundActivityStartMode(
+                            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+                        )
+                        .toBundle()
+                    pendingIntent.send(applicationContext, 0, null, null, null, null, opts)
+                } else {
+                    pendingIntent.send()
+                }
                 return
             }
 

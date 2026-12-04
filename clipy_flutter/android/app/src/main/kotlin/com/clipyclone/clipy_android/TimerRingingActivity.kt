@@ -55,10 +55,9 @@ class TimerRingingActivity : Activity() {
     }
 
     override fun onDestroy() {
-        // Leaving without pressing stop (back gesture / notification tap
-        // opened the app) must not leave the alarm ringing forever.
-        if (!isFinishing) {
-            // Ringer stops via MAX_RING_SECONDS safety, or user re-opens.
+        // Leaving via back gesture / dismiss must stop the alarm immediately.
+        if (isFinishing && !isChangingConfigurations) {
+            TimerRinger.stop()
         }
         super.onDestroy()
     }

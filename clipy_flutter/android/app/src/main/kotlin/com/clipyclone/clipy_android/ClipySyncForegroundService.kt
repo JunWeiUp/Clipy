@@ -59,10 +59,12 @@ class ClipySyncForegroundService : Service() {
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile private var destroyed = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val syncTickRunnable = object : Runnable {
         override fun run() {
+            if (destroyed) return
             renewWakeLock()
             invokeSyncTick()
         }
@@ -76,6 +78,7 @@ class ClipySyncForegroundService : Service() {
      */
     @Volatile private var tickResultReceived = true
     private val tickWatchdogRunnable = Runnable {
+        if (destroyed) return@Runnable
         if (!tickResultReceived) {
             Log.w(TAG, "syncTick watchdog: no Result after ${SYNC_TICK_WATCHDOG_MS}ms, rescheduling")
             renewWakeLock()
@@ -97,7 +100,11 @@ class ClipySyncForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundCompat()
+        destroyed = false
+        if (!startForegroundCompat()) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         renewWakeLock()
         Log.i(TAG, "onStartCommand: intent=${if (intent == null) "null(sticky rebuild)" else "explicit"}")
         (application as? ClipyApplication)?.drainHeadlessClipboard()
@@ -108,6 +115,7 @@ class ClipySyncForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
         stopSyncTicks()
         releaseWakeLock()
         super.onDestroy()
@@ -148,12 +156,14 @@ class ClipySyncForegroundService : Service() {
     }
 
     private fun scheduleNextTick(delayMs: Long) {
+        if (destroyed) return
         val clamped = delayMs.coerceIn(SYNC_TICK_BUSY_MS, SYNC_TICK_IDLE_MS)
         mainHandler.removeCallbacks(syncTickRunnable)
         mainHandler.postDelayed(syncTickRunnable, clamped)
     }
 
     private fun invokeSyncTick() {
+        if (destroyed) return
         (application as? ClipyApplication)?.drainHeadlessClipboard()
 
         val engine = FlutterEngineCache.getInstance().get(ClipyApplication.ENGINE_ID)
@@ -174,6 +184,7 @@ class ClipySyncForegroundService : Service() {
                 object : MethodChannel.Result {
                     override fun success(result: Any?) {
                         disarmTickWatchdog()
+                        if (destroyed) return
                         val delay = when (result) {
                             is Number -> result.toLong()
                             else -> SYNC_TICK_BUSY_MS
@@ -191,12 +202,14 @@ class ClipySyncForegroundService : Service() {
                         errorDetails: Any?,
                     ) {
                         disarmTickWatchdog()
+                        if (destroyed) return
                         Log.w(TAG, "syncTick error: $errorCode $errorMessage")
                         scheduleNextTick(SYNC_TICK_BUSY_MS)
                     }
 
                     override fun notImplemented() {
                         disarmTickWatchdog()
+                        if (destroyed) return
                         scheduleNextTick(SYNC_TICK_BUSY_MS)
                     }
                 },
@@ -229,6 +242,7 @@ class ClipySyncForegroundService : Service() {
 
     /** Acquire or refresh a timed partial wake lock. */
     private fun renewWakeLock() {
+        if (destroyed) return
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         try {
             wakeLock?.let { held ->
@@ -250,7 +264,7 @@ class ClipySyncForegroundService : Service() {
         wakeLock = null
     }
 
-    private fun startForegroundCompat() {
+    private fun startForegroundCompat(): Boolean {
         ensureChannel()
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(getNotificationTitleRes()))
@@ -271,7 +285,15 @@ class ClipySyncForegroundService : Service() {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             else -> 0
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+        return try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+            true
+        } catch (e: Exception) {
+            // Android 12+ throws ForegroundServiceStartNotAllowedException or
+            // SecurityException when background start restrictions apply.
+            Log.e(TAG, "startForegroundCompat denied by system", e)
+            false
+        }
     }
 
     private fun ensureChannel() {

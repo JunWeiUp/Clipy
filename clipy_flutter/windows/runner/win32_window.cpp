@@ -180,8 +180,13 @@ Win32Window::MessageHandler(HWND hwnd,
                             LPARAM const lparam) noexcept {
   switch (message) {
     case WM_DESTROY:
+      // Run subclass teardown while window_handle_ is still valid so
+      // tray icons, hotkeys, and clipboard listeners can unregister cleanly.
+      OnDestroy();
       window_handle_ = nullptr;
-      Destroy();
+      if (g_active_window_count == 0) {
+        WindowClassRegistrar::GetInstance()->UnregisterWindowClass();
+      }
       if (quit_on_close_) {
         PostQuitMessage(0);
       }

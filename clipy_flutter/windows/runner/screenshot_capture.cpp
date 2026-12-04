@@ -34,6 +34,26 @@ bool ValidSize(int width, int height) {
          static_cast<int64_t>(width) * height <= kMaximumPixels;
 }
 
+UINT MonitorDpiForPoint(POINT point, HWND fallback_window) {
+  using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+  HMONITOR display = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+  if (display) {
+    HMODULE shcore = LoadLibraryW(L"Shcore.dll");
+    if (shcore) {
+      auto get_dpi = reinterpret_cast<GetDpiForMonitorFn>(
+          GetProcAddress(shcore, "GetDpiForMonitor"));
+      UINT dpi_x = 0, dpi_y = 0;
+      // MDT_EFFECTIVE_DPI == 0
+      const HRESULT hr = get_dpi ? get_dpi(display, 0, &dpi_x, &dpi_y) : E_FAIL;
+      FreeLibrary(shcore);
+      if (SUCCEEDED(hr) && dpi_x >= 96u) {
+        return dpi_x;
+      }
+    }
+  }
+  return std::max(96u, GetDpiForWindow(fallback_window));
+}
+
 }  // namespace
 
 ScreenshotCapture::ScreenshotCapture(HWND owner, Completion completion,
@@ -86,7 +106,7 @@ bool ScreenshotCapture::Start(ScreenshotMode mode) {
   POINT cursor{};
   GetCursorPos(&cursor);
   const RECT monitor = MonitorAt(cursor);
-  const int scale = dpi_ = std::max(96u, GetDpiForWindow(overlay_));
+  const int scale = dpi_ = static_cast<int>(MonitorDpiForPoint(cursor, overlay_));
   toolbar_item_width_ = MulDiv(92, scale, 96);
   const int toolbar_width = toolbar_item_width_ * 6;
   const int toolbar_height = MulDiv(44, scale, 96);

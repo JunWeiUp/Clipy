@@ -22,20 +22,23 @@ enum ShareSettingsStore {
     }
   }
   static func configure(_ args: [String: Any]) throws {
-    var settings = read()
-    settings.name = String((args["name"] as? String ?? "iPhone").prefix(100))
-    settings.language = args["language"] as? String ?? settings.language
-    if let port = args["port"] as? Int, (1...65535).contains(port) { settings.port = UInt16(port) }
-    let peers = (args["peers"] as? [[String: Any]] ?? []).prefix(128).compactMap { row -> SharePeer? in
-      guard let id = row["peerId"] as? String, !id.isEmpty,
-            let host = row["host"] as? String, validIPv4(host),
-            let port = row["port"] as? Int, (1...65535).contains(port) else { return nil }
-      return SharePeer(peerId: id, name: String((row["name"] as? String ?? host).prefix(100)), host: host, port: UInt16(port))
+    try ShareInboxStore.locked { root in
+      let settingsURL = root.appendingPathComponent("settings.json")
+      var settings = (try? JSONDecoder().decode(ShareSettings.self, from: Data(contentsOf: settingsURL))) ?? ShareSettings()
+      settings.name = String((args["name"] as? String ?? "iPhone").prefix(100))
+      settings.language = args["language"] as? String ?? settings.language
+      if let port = args["port"] as? Int, (1...65535).contains(port) { settings.port = UInt16(port) }
+      let peers = (args["peers"] as? [[String: Any]] ?? []).prefix(128).compactMap { row -> SharePeer? in
+        guard let id = row["peerId"] as? String, !id.isEmpty,
+              let host = row["host"] as? String, validIPv4(host),
+              let port = row["port"] as? Int, (1...65535).contains(port) else { return nil }
+        return SharePeer(peerId: id, name: String((row["name"] as? String ?? host).prefix(100)), host: host, port: UInt16(port))
+      }
+      // Preserve peers explicitly discovered in the extension, replacing stale endpoints by ID.
+      let ids = Set(peers.map(\.peerId))
+      settings.peers = Array((peers + settings.peers.filter { !ids.contains($0.peerId) }).prefix(128))
+      try JSONEncoder().encode(settings).write(to: settingsURL, options: .atomic)
     }
-    // Preserve peers explicitly discovered in the extension, replacing stale endpoints by ID.
-    let ids = Set(peers.map(\.peerId))
-    settings.peers = Array((peers + settings.peers.filter { !ids.contains($0.peerId) }).prefix(128))
-    try write(settings)
   }
   static func validIPv4(_ value: String) -> Bool {
     var address = in_addr()

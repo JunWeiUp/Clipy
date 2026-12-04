@@ -53,11 +53,12 @@ private final class ShareResult<Value> {
     condition.lock(); defer { condition.unlock() }
     return try result?.get()
   }
-  func wait(seconds: TimeInterval, cancellation: ShareCancellation) throws -> Value {
+  func wait(seconds: TimeInterval, cancellation: ShareCancellation, isClosed: () -> Bool = { false }) throws -> Value {
     condition.lock(); defer { condition.unlock() }
     let deadline = Date().addingTimeInterval(seconds)
     while result == nil {
       try cancellation.check()
+      if isClosed() { throw ShareTransferError.cancelled }
       guard Date() < deadline else { throw ShareTransferError.timeout }
       _ = condition.wait(until: min(deadline, Date().addingTimeInterval(0.1)))
     }
@@ -71,6 +72,9 @@ private final class ShareSocket {
   private let connection: NWConnection
   private let id: UUID
   private let writes = NSLock()
+  private let stateLock = NSLock()
+  private var closed = false
+  private var isClosed: Bool { stateLock.lock(); defer { stateLock.unlock() }; return closed }
   init(host: String, port: UInt16, cancellation: ShareCancellation, timeout: TimeInterval) throws {
     self.cancellation = cancellation
     connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
@@ -86,10 +90,19 @@ private final class ShareSocket {
     }
     connection.start(queue: .global(qos: .userInitiated))
     do { _ = try ready.wait(seconds: timeout, cancellation: cancellation) }
-    catch { connection.cancel(); cancellation.remove(id); throw error }
+    catch { close(); throw error }
   }
   deinit { close() }
-  func close() { connection.cancel(); cancellation.remove(id) }
+  func close() {
+    stateLock.lock()
+    let alreadyClosed = closed
+    closed = true
+    stateLock.unlock()
+    if !alreadyClosed {
+      connection.cancel()
+      cancellation.remove(id)
+    }
+  }
   func send(_ frame: [String: Any]) throws {
     let body = try JSONSerialization.data(withJSONObject: frame)
     guard !body.isEmpty, body.count <= 2 * 1024 * 1024 else { throw ShareTransferError.invalidFrame }
@@ -97,24 +110,26 @@ private final class ShareSocket {
     var data = Data(bytes: &size, count: 4); data.append(body)
     writes.lock(); defer { writes.unlock() }
     try cancellation.check()
+    if isClosed { throw ShareTransferError.cancelled }
     let result = ShareResult<Bool>()
     connection.send(content: data, completion: .contentProcessed { error in
       result.finish(error == nil ? .success(true) : .failure(ShareTransferError.connection))
     })
-    _ = try result.wait(seconds: 120, cancellation: cancellation)
+    _ = try result.wait(seconds: 120, cancellation: cancellation, isClosed: { self.isClosed })
   }
   private func read(_ count: Int, timeout: TimeInterval) throws -> Data {
     let deadline = Date().addingTimeInterval(timeout)
     var bytes = Data()
     while bytes.count < count {
       try cancellation.check()
+      if isClosed { throw ShareTransferError.cancelled }
       let result = ShareResult<Data>()
       connection.receive(minimumIncompleteLength: 1, maximumLength: count - bytes.count) { data, _, complete, error in
         if let data, !data.isEmpty { result.finish(.success(data)) }
         else if complete || error != nil { result.finish(.failure(ShareTransferError.connection)) }
         else { result.finish(.failure(ShareTransferError.invalidFrame)) }
       }
-      bytes.append(try result.wait(seconds: max(0, deadline.timeIntervalSinceNow), cancellation: cancellation))
+      bytes.append(try result.wait(seconds: max(0, deadline.timeIntervalSinceNow), cancellation: cancellation, isClosed: { self.isClosed }))
     }
     return bytes
   }

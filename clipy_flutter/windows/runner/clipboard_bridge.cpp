@@ -154,7 +154,8 @@ std::vector<uint8_t> EncodeDib(HANDLE dib) {
        header.biSize == sizeof(BITMAPV4HEADER) ||
        header.biSize == sizeof(BITMAPV5HEADER)) &&
       header.biSize <= size && header.biPlanes == 1 &&
-      (header.biBitCount > 8 || header.biClrUsed <= (1u << header.biBitCount)) &&
+      (header.biBitCount <= 8 ? header.biClrUsed <= (1u << header.biBitCount)
+                              : header.biClrUsed <= 65536u) &&
       header.biWidth > 0 && header.biWidth <= 16384 &&
       header.biHeight != 0 && header.biHeight >= -16384 &&
       header.biHeight <= 16384 &&
@@ -164,25 +165,30 @@ std::vector<uint8_t> EncodeDib(HANDLE dib) {
        (header.biCompression == BI_BITFIELDS && (header.biBitCount == 16 || header.biBitCount == 32)))) {
     const SIZE_T colors = header.biBitCount <= 8
         ? (header.biClrUsed != 0 ? header.biClrUsed : 1u << header.biBitCount)
-        : 0;
+        : header.biClrUsed;
     const SIZE_T masks = header.biCompression == BI_BITFIELDS &&
                                  header.biSize == sizeof(BITMAPINFOHEADER)
                              ? 3 * sizeof(DWORD) : 0;
-    const SIZE_T offset = header.biSize + colors * sizeof(RGBQUAD) + masks;
-    const uint64_t stride = ((static_cast<uint64_t>(header.biWidth) * header.biBitCount + 31) / 32) * 4;
-    const uint64_t height = header.biHeight < 0 ? -static_cast<int64_t>(header.biHeight) : header.biHeight;
-    if (offset <= size && stride * height <= size - offset) {
-      auto* pixels = reinterpret_cast<const uint8_t*>(info) + offset;
-      bytes = EncodeAlphaDib(header, pixels, stride, height);
-      HDC dc = bytes.empty() ? GetDC(nullptr) : nullptr;
-      if (dc) {
-        HBITMAP bitmap = CreateDIBitmap(dc, &header, CBM_INIT, pixels, info,
-                                       DIB_RGB_COLORS);
-        if (bitmap) {
-          bytes = EncodeBitmap(bitmap);
-          DeleteObject(bitmap);
+    const SIZE_T remaining_after_header = size - header.biSize;
+    const SIZE_T color_bytes = colors * sizeof(RGBQUAD);
+    if (colors <= remaining_after_header / sizeof(RGBQUAD) &&
+        masks <= remaining_after_header - color_bytes) {
+      const SIZE_T offset = header.biSize + color_bytes + masks;
+      const uint64_t stride = ((static_cast<uint64_t>(header.biWidth) * header.biBitCount + 31) / 32) * 4;
+      const uint64_t height = header.biHeight < 0 ? -static_cast<int64_t>(header.biHeight) : header.biHeight;
+      if (offset <= size && stride * height <= size - offset) {
+        auto* pixels = reinterpret_cast<const uint8_t*>(info) + offset;
+        bytes = EncodeAlphaDib(header, pixels, stride, height);
+        HDC dc = bytes.empty() ? GetDC(nullptr) : nullptr;
+        if (dc) {
+          HBITMAP bitmap = CreateDIBitmap(dc, &header, CBM_INIT, pixels, info,
+                                         DIB_RGB_COLORS);
+          if (bitmap) {
+            bytes = EncodeBitmap(bitmap);
+            DeleteObject(bitmap);
+          }
+          ReleaseDC(nullptr, dc);
         }
-        ReleaseDC(nullptr, dc);
       }
     }
   }
@@ -268,14 +274,17 @@ flutter::EncodableMap ReadClipboardSnapshot(HWND owner) {
   if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
     HANDLE text = GetClipboardData(CF_UNICODETEXT);
     if (text) {
+      const SIZE_T byte_size = GlobalSize(text);
+      const size_t max_chars = byte_size / sizeof(wchar_t);
       const auto* value = static_cast<const wchar_t*>(GlobalLock(text));
-      if (value) {
+      if (value && max_chars > 0) {
+        const size_t len = wcsnlen(value, max_chars);
         snapshot[flutter::EncodableValue("type")] =
             flutter::EncodableValue("text");
         snapshot[flutter::EncodableValue("text")] =
-            flutter::EncodableValue(Utf8(value));
-        GlobalUnlock(text);
+            flutter::EncodableValue(Utf8(std::wstring(value, len)));
       }
+      if (value) GlobalUnlock(text);
     }
   }
   CloseClipboard();

@@ -103,11 +103,16 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     section == 0 ? t("文件 · 单个不超过 1 GiB", "Files · up to 1 GiB each") : t("选择接收设备", "Choose a receiving device")
   }
   func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
-    let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
+    let cell = tableView.dequeueReusableCell(withIdentifier: "cell")
+      ?? UITableViewCell(style: .subtitle, reuseIdentifier: "cell")
     cell.textLabel?.numberOfLines = 2; cell.detailTextLabel?.numberOfLines = 0
     cell.textLabel?.font = .preferredFont(forTextStyle: .body)
     cell.detailTextLabel?.font = .preferredFont(forTextStyle: .caption1)
     cell.detailTextLabel?.textColor = .secondaryLabel
+    cell.imageView?.image = nil
+    cell.imageView?.tintColor = nil
+    cell.selectionStyle = .default
+    cell.accessibilityTraits = .none
     if path.section == 0 {
       let item = files[path.row]
       cell.textLabel?.text = item.name
@@ -210,12 +215,13 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
       }
     }
     var seen = Set<String>()
-    endpoints = endpoints.filter { seen.insert("\($0.0):\($0.1)").inserted }
+    endpoints = Array(endpoints.filter { seen.insert("\($0.0):\($0.1)").inserted }.prefix(640))
     let total = endpoints.count
     var completed = 0
+    var lastStatusUpdate = Date.distantPast
     let group = DispatchGroup()
     status.text = t("正在查找设备…", "Searching for devices…"); update()
-    for (host, port) in endpoints.prefix(640) {
+    for (host, port) in endpoints {
       group.enter()
       scans.addOperation { [weak self] in
         defer { group.leave() }
@@ -224,12 +230,18 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
         DispatchQueue.main.async {
           guard !self.lifetime.isCancelled, !token.isCancelled else { return }
           completed += 1
+          var foundPeer = false
           if let peer {
             self.peers.removeAll { $0.peerId == peer.peerId }; self.peers.append(peer)
             self.peers.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            foundPeer = true
           }
-          self.status.text = self.t("查找设备", "Searching") + " \(completed)/\(total)"
-          self.update()
+          let now = Date()
+          if foundPeer || completed == total || now.timeIntervalSince(lastStatusUpdate) >= 0.15 {
+            lastStatusUpdate = now
+            self.status.text = self.t("查找设备", "Searching") + " \(completed)/\(total)"
+            if foundPeer { self.update() }
+          }
         }
       }
     }
@@ -326,11 +338,25 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     }
   }
 
-  private func tearDown() {
+  private func tearDown(completion: (() -> Void)? = nil) {
     lifetime.cancel(); scanCancellation.cancel(); sendCancellation.cancel(); providerProgress?.cancel()
-    if let id = batchID { worker.async { try? ShareInboxStore.remove(id) } }
+    let id = batchID
+    batchID = nil
+    if let id {
+      worker.async {
+        try? ShareInboxStore.remove(id)
+        if let completion { DispatchQueue.main.async(execute: completion) }
+      }
+    } else if let completion {
+      completion()
+    }
   }
-  @objc private func closeShare() { tearDown(); extensionContext?.completeRequest(returningItems: nil) }
+  @objc private func closeShare() {
+    // Delete staged temporary files before telling the host to tear down the extension process.
+    tearDown { [weak self] in
+      self?.extensionContext?.completeRequest(returningItems: nil)
+    }
+  }
   override func viewDidDisappear(_ animated: Bool) {
     super.viewDidDisappear(animated)
     if isBeingDismissed || navigationController?.isBeingDismissed == true { tearDown() }

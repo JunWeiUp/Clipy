@@ -16,6 +16,8 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMethodCodec
+import java.lang.ref.WeakReference
 
 /**
  * Single registry for sync-critical MethodChannels.
@@ -44,6 +46,10 @@ object PlatformChannels {
     @Volatile
     private var notificationsChannel: MethodChannel? = null
 
+    @Volatile
+    private var lastSoftRebindMs: Long = 0L
+    private const val SOFT_REBIND_THROTTLE_MS = 30_000L
+
     private val mainHandler = Handler(Looper.getMainLooper())
 
     fun registerAll(app: ClipyApplication, engine: FlutterEngine) {
@@ -59,24 +65,26 @@ object PlatformChannels {
 
     /**
      * Merge Activity-only notification methods into the existing channel handler
-     * without clearing NLS ownership. Also wires clipboard monitoring (needs
-     * Activity context for clipboard listener).
+     * without clearing NLS ownership or strongly retaining a destroyed Activity.
      */
     fun attachActivityHandlers(activity: MainActivity, engine: FlutterEngine) {
+        val app = activity.application as ClipyApplication
+        val activityRef = WeakReference(activity)
         val notif = notificationsChannel
             ?: MethodChannel(engine.dartExecutor.binaryMessenger, NOTIFICATIONS).also {
                 notificationsChannel = it
                 ClipyNotificationListenerService.setMethodChannel(it)
             }
         notif.setMethodCallHandler { call, result ->
-            if (handleNotificationCore(activity.application as ClipyApplication, call, result)) {
+            if (handleNotificationCore(app, call, result)) {
                 return@setMethodCallHandler
             }
             when (call.method) {
                 "openListenerSettings" -> {
                     val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
                     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    activity.startActivity(intent)
+                    val ctx: Context = activityRef.get()?.takeUnless { it.isDestroyed } ?: app
+                    ctx.startActivity(intent)
                     result.success(null)
                 }
                 "openNotification" -> {
@@ -95,12 +103,17 @@ object PlatformChannels {
                     }
                 }
                 "getInstalledApps" -> {
+                    val act = activityRef.get()?.takeUnless { it.isDestroyed }
+                    if (act == null) {
+                        result.error("NO_ACTIVITY", "Activity not available", null)
+                        return@setMethodCallHandler
+                    }
                     Thread {
                         try {
-                            val apps = activity.getInstalledAppsListPublic()
-                            activity.runOnUiThread { result.success(apps) }
+                            val apps = act.getInstalledAppsListPublic()
+                            mainHandler.post { result.success(apps) }
                         } catch (e: Exception) {
-                            activity.runOnUiThread {
+                            mainHandler.post {
                                 result.error("GET_APPS_FAILED", e.message, null)
                             }
                         }
@@ -108,51 +121,18 @@ object PlatformChannels {
                 }
                 "requestListenerRebind" -> {
                     val force = call.argument<Boolean>("force") ?: false
-                    if (activity.isNotificationListenerEnabledPublic()) {
+                    if (isNotificationListenerEnabled(app)) {
                         if (force) {
-                            ClipyNotificationListenerService.forceReconnect(activity, reason = "flutter")
+                            ClipyNotificationListenerService.forceReconnect(app, reason = "flutter")
                         } else {
-                            activity.requestNotificationListenerRebindPublic()
+                            requestSoftRebindThrottled(app, reason = "activity")
                         }
                     }
                     result.success(null)
                 }
                 "openOemAutostartSettings" -> {
-                    result.success(activity.openOemAutostartSettingsPublic())
-                }
-                "refreshActiveNotifications" -> {
-                    val listener = ClipyNotificationListenerService.instance
-                    if (listener != null) {
-                        try {
-                            result.success(listener.collectActiveNotifications())
-                        } catch (e: Exception) {
-                            result.error("REFRESH_FAILED", e.message, null)
-                        }
-                    } else if (activity.isNotificationListenerEnabledPublic()) {
-                        activity.requestNotificationListenerRebindPublic()
-                        result.success(emptyList<Map<String, Any?>>())
-                    } else {
-                        result.error("NO_LISTENER", "NotificationListenerService not running", null)
-                    }
-                }
-                "getListenerStatus" -> {
-                    val permissionGranted = activity.isNotificationListenerEnabledPublic()
-                    val listener = ClipyNotificationListenerService.instance
-                    val actuallyConnected = ClipyNotificationListenerService.listenerConnected
-                    val activeCount = try {
-                        listener?.activeNotifications?.size ?: 0
-                    } catch (_: Exception) {
-                        0
-                    }
-                    result.success(
-                        mapOf(
-                            "permissionGranted" to permissionGranted,
-                            "serviceConnected" to (listener != null && actuallyConnected),
-                            "serviceBound" to (listener != null),
-                            "listenerConnected" to actuallyConnected,
-                            "activeNotificationCount" to activeCount,
-                        ),
-                    )
+                    val act = activityRef.get()?.takeUnless { it.isDestroyed }
+                    result.success(act?.openOemAutostartSettingsPublic() ?: false)
                 }
                 else -> result.notImplemented()
             }
@@ -160,6 +140,31 @@ object PlatformChannels {
 
         // Keep NLS pointed at this channel (same instance as Application when possible).
         ClipyNotificationListenerService.setMethodChannel(notif)
+    }
+
+    /**
+     * Restores headless Application-scoped handlers when [MainActivity] is
+     * destroyed so the surviving engine never leaks or invokes a dead Activity.
+     */
+    fun detachActivityHandlers(app: ClipyApplication, engine: FlutterEngine) {
+        registerClipboard(app, engine)
+        val notif = notificationsChannel
+            ?: MethodChannel(engine.dartExecutor.binaryMessenger, NOTIFICATIONS).also {
+                notificationsChannel = it
+            }
+        notif.setMethodCallHandler { call, result ->
+            if (!handleNotificationCore(app, call, result)) {
+                result.notImplemented()
+            }
+        }
+        ClipyNotificationListenerService.setMethodChannel(notif)
+    }
+
+    private fun requestSoftRebindThrottled(app: ClipyApplication, reason: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastSoftRebindMs < SOFT_REBIND_THROTTLE_MS) return
+        lastSoftRebindMs = now
+        ClipyNotificationListenerService.softRebind(app, reason = reason)
     }
 
     private fun registerStorage(app: ClipyApplication, engine: FlutterEngine) {
@@ -270,19 +275,28 @@ object PlatformChannels {
                         result.error("REFRESH_FAILED", e.message, null)
                     }
                 } else {
+                    if (isNotificationListenerEnabled(app)) {
+                        requestSoftRebindThrottled(app, reason = "refresh")
+                    }
                     result.success(emptyList<Map<String, Any?>>())
                 }
                 return true
             }
             "getListenerStatus" -> {
                 val listener = ClipyNotificationListenerService.instance
+                val actuallyConnected = ClipyNotificationListenerService.listenerConnected
+                val activeCount = try {
+                    listener?.activeNotifications?.size ?: 0
+                } catch (_: Exception) {
+                    0
+                }
                 result.success(
                     mapOf(
                         "permissionGranted" to isNotificationListenerEnabled(app),
                         "serviceBound" to (listener != null),
-                        "listenerConnected" to ClipyNotificationListenerService.listenerConnected,
-                        "serviceConnected" to
-                            (listener != null && ClipyNotificationListenerService.listenerConnected),
+                        "listenerConnected" to actuallyConnected,
+                        "serviceConnected" to (listener != null && actuallyConnected),
+                        "activeNotificationCount" to activeCount,
                     ),
                 )
                 return true
@@ -314,7 +328,9 @@ object PlatformChannels {
      * to the macOS CryptoKit implementation.
      */
     private fun registerSyncCrypto(engine: FlutterEngine) {
-        MethodChannel(engine.dartExecutor.binaryMessenger, SYNC_CRYPTO)
+        val messenger = engine.dartExecutor.binaryMessenger
+        val backgroundQueue = messenger.makeBackgroundTaskQueue()
+        MethodChannel(messenger, SYNC_CRYPTO, StandardMethodCodec.INSTANCE, backgroundQueue)
             .setMethodCallHandler { call, result ->
                 val key = call.argument<ByteArray>("key")
                 val nonce = call.argument<ByteArray>("nonce")

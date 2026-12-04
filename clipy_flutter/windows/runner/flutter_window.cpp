@@ -35,10 +35,13 @@ constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Ru
 
 // Bounded metadata-only diagnostics for user-initiated capture sessions.
 void CaptureTrace(const char* stage) {
-  wchar_t base[32768]{};
-  const DWORD length = GetEnvironmentVariableW(L"APPDATA", base, 32768);
-  if (length == 0 || length >= 32768) return;
-  std::wstring folder = std::wstring(base) + L"\\ClipyClone";
+  const DWORD required = GetEnvironmentVariableW(L"APPDATA", nullptr, 0);
+  if (required == 0 || required > 32768) return;
+  std::wstring base(required, L'\0');
+  const DWORD length = GetEnvironmentVariableW(L"APPDATA", base.data(), required);
+  if (length == 0 || length >= required) return;
+  base.resize(length);
+  std::wstring folder = base + L"\\ClipyClone";
   CreateDirectoryW(folder.c_str(), nullptr);
   HANDLE file = CreateFileW((folder + L"\\capture-trace.log").c_str(), GENERIC_WRITE,
       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -54,6 +57,15 @@ void CaptureTrace(const char* stage) {
   CloseHandle(file);
 }
 
+std::string TruncateUtf8(const std::string& input, size_t max_bytes) {
+  if (input.size() <= max_bytes) return input;
+  size_t end = max_bytes;
+  while (end > 0 && (static_cast<unsigned char>(input[end]) & 0xC0) == 0x80) {
+    --end;
+  }
+  return input.substr(0, end);
+}
+
 bool StartupEnabled() {
   DWORD size = 0;
   return RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"ClipyClone", RRF_RT_REG_SZ,
@@ -64,10 +76,11 @@ bool SetStartup(bool enabled) {
   if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return false;
   LONG status;
   if (enabled) {
-    wchar_t path[32768];
-    const DWORD length = GetModuleFileNameW(nullptr, path, 32768);
-    if (!length || length >= 32768) { RegCloseKey(key); return false; }
-    const std::wstring command = L"\"" + std::wstring(path, length) + L"\" --startup";
+    std::wstring path(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (!length || length >= path.size()) { RegCloseKey(key); return false; }
+    path.resize(length);
+    const std::wstring command = L"\"" + path + L"\" --startup";
     status = RegSetValueExW(key, L"ClipyClone", 0, REG_SZ,
         reinterpret_cast<const BYTE*>(command.c_str()), static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
   } else {
@@ -129,6 +142,7 @@ bool FlutterWindow::OnCreate() {
   // Win32Window::Create calls virtual OnDestroy even before first creation.
   // A fresh HWND must leave that teardown state before accepting capture/tray work.
   shutting_down_ = false;
+  owned_hwnd_ = GetHandle();
   window_mode_ = WindowMode::kMain;
   window_transition_ = false;
   CaptureTrace("window-created-ready");
@@ -177,14 +191,23 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   shutting_down_ = true;
-  KillTimer(GetHandle(), kScreenshotDelayTimer);
-  KillTimer(GetHandle(), kPanelDismissTimer);
-  if (history_hotkey_registered_) UnregisterHotKey(GetHandle(), history_hotkey_id_);
-  if (screenshot_hotkey_registered_) UnregisterHotKey(GetHandle(), screenshot_hotkey_id_);
+  HWND hwnd = GetHandle() ? GetHandle() : owned_hwnd_;
+  if (hwnd) {
+    KillTimer(hwnd, kScreenshotDelayTimer);
+    KillTimer(hwnd, kPanelDismissTimer);
+    if (history_hotkey_registered_) {
+      UnregisterHotKey(hwnd, history_hotkey_id_);
+      history_hotkey_registered_ = false;
+    }
+    if (screenshot_hotkey_registered_) {
+      UnregisterHotKey(hwnd, screenshot_hotkey_id_);
+      screenshot_hotkey_registered_ = false;
+    }
+  }
   if (screenshot_capture_) screenshot_capture_->Cancel();
   screenshot_capture_.reset();
   screenshot_completion_.reset();
-  if (GetHandle()) RemoveClipboardFormatListener(GetHandle());
+  if (hwnd) RemoveClipboardFormatListener(hwnd);
   RemoveTrayIcon();
   if (clipboard_channel_) clipboard_channel_->SetMethodCallHandler(nullptr);
   if (screenshot_channel_) screenshot_channel_->SetMethodCallHandler(nullptr);
@@ -211,6 +234,7 @@ void FlutterWindow::OnDestroy() {
     Gdiplus::GdiplusShutdown(gdiplus_token_);
     gdiplus_token_ = 0;
   }
+  owned_hwnd_ = nullptr;
 
   Win32Window::OnDestroy();
 }
@@ -327,7 +351,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       }
       return 0;
     case kTrayMessage: {
-      const bool version4 = tray_version4_ || phone_notifications_.count(HIWORD(lparam)) != 0;
+      const bool version4 = tray_version4_ ||
+                            phone_notifications_.count(HIWORD(lparam)) != 0 ||
+                            receipt_paths_.count(HIWORD(lparam)) != 0;
       const UINT event = version4 ? LOWORD(lparam) : static_cast<UINT>(lparam);
       const UINT id = version4 ? HIWORD(lparam) : static_cast<UINT>(wparam);
       if (id == kTrayId && (event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK ||
@@ -348,7 +374,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       if (id != kTrayId) {
         auto receipt = receipt_paths_.find(id);
         if (receipt != receipt_paths_.end()) {
-          if (event == NIN_BALLOONUSERCLICK || event == NIN_SELECT) {
+          if (event == NIN_BALLOONUSERCLICK || event == NIN_SELECT || event == NIN_KEYSELECT) {
             if (!RevealFileInExplorer(receipt->second)) {
               const auto separator = receipt->second.find_last_of("/\\");
               if (separator != std::string::npos) {
@@ -357,12 +383,15 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                 std::wstring wide(static_cast<size_t>(length), L'\0');
                 if (length > 0) {
                   MultiByteToWideChar(CP_UTF8, 0, folder.data(), static_cast<int>(folder.size()), wide.data(), length);
-                  ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                  const DWORD attrs = GetFileAttributesW(wide.c_str());
+                  if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                  }
                 }
               }
             }
             RemoveReceipt(id);
-          } else if (event == NIN_BALLOONTIMEOUT) {
+          } else if (event == NIN_BALLOONTIMEOUT || event == NIN_BALLOONHIDE) {
             RemoveReceipt(id);
           }
         }
@@ -695,7 +724,7 @@ void FlutterWindow::InstallPlatformChannels() {
     auto text = [&](const char* key) -> std::string {
       const auto* value = MapValue(call.arguments(), key);
       const auto* string = value ? std::get_if<std::string>(value) : nullptr;
-      return string ? string->substr(0, 4096) : std::string{};
+      return string ? TruncateUtf8(*string, 4096) : std::string{};
     };
     const auto id = text("id");
     const auto title = text("title");
@@ -743,11 +772,14 @@ void FlutterWindow::AddTrayIcon() {
 
 void FlutterWindow::RemoveTrayIcon() {
   if (!tray_added_) return;
-  NOTIFYICONDATAW icon{};
-  icon.cbSize = sizeof(icon);
-  icon.hWnd = GetHandle();
-  icon.uID = kTrayId;
-  Shell_NotifyIconW(NIM_DELETE, &icon);
+  HWND hwnd = GetHandle() ? GetHandle() : owned_hwnd_;
+  if (hwnd) {
+    NOTIFYICONDATAW icon{};
+    icon.cbSize = sizeof(icon);
+    icon.hWnd = hwnd;
+    icon.uID = kTrayId;
+    Shell_NotifyIconW(NIM_DELETE, &icon);
+  }
   tray_added_ = false;
   tray_version4_ = false;
 }
@@ -813,7 +845,9 @@ bool FlutterWindow::ShowQuickPanel(bool capture_result) {
   if (!display || !GetMonitorInfoW(display, &monitor)) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &monitor.rcWork, 0);
   }
-  const int dpi = std::max(96u, GetDpiForWindow(window));
+  const UINT monitor_dpi = display ? FlutterDesktopGetDpiForMonitor(display)
+                                   : GetDpiForWindow(window);
+  const int dpi = static_cast<int>(std::max(96u, monitor_dpi));
   const int width = std::min(MulDiv(capture_result ? 360 : 400, dpi, 96), static_cast<int>(monitor.rcWork.right - monitor.rcWork.left));
   const int height = std::min(MulDiv(capture_result ? 320 : 640, dpi, 96), static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top));
   const int margin = MulDiv(12, dpi, 96);
@@ -848,12 +882,23 @@ void FlutterWindow::LeaveQuickPanel(bool show_main) {
   quick_panel_pinned_ = false;
   HWND window = GetHandle();
   ShowWindow(window, SW_HIDE);
-  SetWindowLongPtrW(window, GWL_STYLE, saved_window_style_);
+  SetWindowLongPtrW(window, GWL_STYLE, saved_window_style_ & ~WS_VISIBLE);
   SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-  SetWindowPlacement(window, &saved_window_placement_);
-  if (show_main) ShowFromTray();
-  else ShowWindow(window, SW_HIDE);
+  WINDOWPLACEMENT placement = saved_window_placement_;
+  if (show_main) {
+    if (placement.showCmd == SW_HIDE || placement.showCmd == SW_SHOWMINIMIZED ||
+        placement.showCmd == SW_MINIMIZE) {
+      placement.showCmd = SW_SHOWNORMAL;
+    }
+    SetWindowPlacement(window, &placement);
+    ShowWindow(window, placement.showCmd == SW_SHOWMAXIMIZED ? SW_SHOWMAXIMIZED : SW_RESTORE);
+    SetForegroundWindow(window);
+  } else {
+    placement.showCmd = SW_HIDE;
+    SetWindowPlacement(window, &placement);
+    ShowWindow(window, SW_HIDE);
+  }
   window_transition_ = false;
   PublishWindowMode();
 }
@@ -981,11 +1026,14 @@ void FlutterWindow::ShowTrayMenu() {
 }
 
 void FlutterWindow::RemoveReceipt(UINT id) {
-  NOTIFYICONDATAW icon{};
-  icon.cbSize = sizeof(icon);
-  icon.hWnd = GetHandle();
-  icon.uID = id;
-  Shell_NotifyIconW(NIM_DELETE, &icon);
+  HWND hwnd = GetHandle() ? GetHandle() : owned_hwnd_;
+  if (hwnd) {
+    NOTIFYICONDATAW icon{};
+    icon.cbSize = sizeof(icon);
+    icon.hWnd = hwnd;
+    icon.uID = id;
+    Shell_NotifyIconW(NIM_DELETE, &icon);
+  }
   receipt_paths_.erase(id);
 }
 
@@ -1005,7 +1053,10 @@ bool FlutterWindow::NotifyReceivedFile(const std::string& path, const std::strin
   wcscpy_s(icon.szTip, L"Clipy - Received file");
   if (!Shell_NotifyIconW(NIM_ADD, &icon)) return false;
   icon.uVersion = NOTIFYICON_VERSION_4;
-  Shell_NotifyIconW(NIM_SETVERSION, &icon);
+  if (!Shell_NotifyIconW(NIM_SETVERSION, &icon)) {
+    Shell_NotifyIconW(NIM_DELETE, &icon);
+    return false;
+  }
   const int length = MultiByteToWideChar(CP_UTF8, 0, name.data(), static_cast<int>(name.size()), nullptr, 0);
   std::wstring wide(static_cast<size_t>(length), L'\0');
   if (length > 0) MultiByteToWideChar(CP_UTF8, 0, name.data(), static_cast<int>(name.size()), wide.data(), length);
@@ -1023,11 +1074,14 @@ bool FlutterWindow::NotifyReceivedFile(const std::string& path, const std::strin
 }
 
 void FlutterWindow::RemovePhoneNotification(UINT id) {
-  NOTIFYICONDATAW icon{};
-  icon.cbSize = sizeof(icon);
-  icon.hWnd = GetHandle();
-  icon.uID = id;
-  Shell_NotifyIconW(NIM_DELETE, &icon);
+  HWND hwnd = GetHandle() ? GetHandle() : owned_hwnd_;
+  if (hwnd) {
+    NOTIFYICONDATAW icon{};
+    icon.cbSize = sizeof(icon);
+    icon.hWnd = hwnd;
+    icon.uID = id;
+    Shell_NotifyIconW(NIM_DELETE, &icon);
+  }
   phone_notifications_.erase(id);
 }
 
