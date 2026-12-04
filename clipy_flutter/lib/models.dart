@@ -37,7 +37,10 @@ class HistoryItem {
       case 'fileURL':
         return '[File] ${value.toString().split(Platform.pathSeparator).last}';
       case 'fileURLs':
-        final paths = value as List<String>;
+        final paths = value is List
+            ? value.map((e) => e.toString()).toList()
+            : <String>[];
+        if (paths.isEmpty) return '[0 Files]';
         return '[${paths.length} Files] ${paths.first.split(Platform.pathSeparator).last}';
       default:
         return '[$type]';

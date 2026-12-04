@@ -31,14 +31,13 @@ extension SyncFrameDispatchMethods on SyncManager {
         final d = syncEncodeFrame(pong);
         final session = _sessions[from];
         if (d != null && session != null) {
-          try {
-            session.socket.add(d);
-          } catch (e) {
-            appLog(
+          session.writer.enqueue(
+            d,
+            onError: (e) => appLog(
               'pong send failed to ${from.substring(0, from.length.clamp(0, 8))}: $e',
               level: 'warning',
-            );
-          }
+            ),
+          );
         }
         break;
       case SyncType.pong:
@@ -207,6 +206,7 @@ extension SyncFrameDispatchMethods on SyncManager {
     // Oldest first so the peer's list ends with the newest on top after ingest.
     var batchCount = 0;
     for (final entry in recent.reversed) {
+      if (!identical(_sessions[remotePeerId], session)) return;
       final payload = _encrypt(entry.text);
       if (payload == null) continue;
       final env = SyncEnvelope.make(
@@ -219,13 +219,11 @@ extension SyncFrameDispatchMethods on SyncManager {
       final data = syncEncodeFrame(env);
       if (data == null) continue;
       try {
-        session.socket.add(data);
+        session.writer.enqueue(data);
         // Drain as we go: queueing all 200 encoded frames before one flush
         // used to spike memory by the entire response size.
         if (++batchCount % 25 == 0) {
-          try {
-            await session.socket.flush();
-          } catch (_) {}
+          await session.writer.flush();
         }
       } catch (e) {
         appLog('history.fetch push failed: $e', level: 'warning');
@@ -233,7 +231,7 @@ extension SyncFrameDispatchMethods on SyncManager {
       }
     }
     try {
-      await session.socket.flush();
+      await session.writer.flush();
     } catch (_) {}
   }
 
@@ -247,14 +245,13 @@ extension SyncFrameDispatchMethods on SyncManager {
     final data = syncEncodeFrame(env);
     final session = _sessions[peerId];
     if (data == null || session == null) return;
-    try {
-      session.socket.add(data);
-    } catch (e) {
-      appLog(
+    session.writer.enqueue(
+      data,
+      onError: (e) => appLog(
         'ack send failed to ${peerId.substring(0, peerId.length.clamp(0, 8))}: $e',
         level: 'warning',
-      );
-    }
+      ),
+    );
   }
 
   /// A notification ACK belongs only to its sender. Do not fan it out to all
@@ -267,11 +264,13 @@ extension SyncFrameDispatchMethods on SyncManager {
       SyncEnvelope.make(type: SyncType.notifAck, peerId: peerId, hash: hash),
     );
     if (data == null) return;
-    try {
-      session.socket.add(data);
-    } catch (e) {
-      appLog('notification ACK send failed to $toPeerId: $e', level: 'warning');
-    }
+    session.writer.enqueue(
+      data,
+      onError: (e) => appLog(
+        'notification ACK send failed to $toPeerId: $e',
+        level: 'warning',
+      ),
+    );
   }
 
   Future<void> broadcastSync(String content, String hash) async {

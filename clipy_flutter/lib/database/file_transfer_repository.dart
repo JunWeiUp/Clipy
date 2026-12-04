@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 import 'app_database.dart';
 import '../storage_paths.dart';
@@ -55,33 +56,36 @@ class FileTransferRepository {
     final db = await _db;
     // Delete the received files too, otherwise the Clipy/ directory grows forever
     // even though the DB rows are capped.
-    final expired = await db.rawQuery(
-      '''
-      SELECT file_path FROM file_transfers
-      WHERE id NOT IN (
-        SELECT id FROM file_transfers
-        ORDER BY created_at DESC
-        LIMIT ?
-      )
-    ''',
-      [maxRows],
-    );
+    final expired = await db.transaction((txn) async {
+      final rows = await txn.rawQuery(
+        '''
+        SELECT file_path FROM file_transfers
+        WHERE id NOT IN (
+          SELECT id FROM file_transfers
+          ORDER BY created_at DESC, id DESC
+          LIMIT ?
+        )
+      ''',
+        [maxRows],
+      );
+      await txn.rawDelete(
+        '''
+        DELETE FROM file_transfers
+        WHERE id NOT IN (
+          SELECT id FROM file_transfers
+          ORDER BY created_at DESC, id DESC
+          LIMIT ?
+        )
+      ''',
+        [maxRows],
+      );
+      return rows;
+    });
     for (final row in expired) {
       final path = row['file_path'] as String?;
       if (path == null) continue;
       await _deleteReceivedFileIfManaged(path);
     }
-    await db.rawDelete(
-      '''
-      DELETE FROM file_transfers
-      WHERE id NOT IN (
-        SELECT id FROM file_transfers
-        ORDER BY created_at DESC
-        LIMIT ?
-      )
-    ''',
-      [maxRows],
-    );
   }
 
   /// Only delete files inside our own receive directories; records may also
@@ -89,12 +93,12 @@ class FileTransferRepository {
   /// public `Download/Clipy/` (current) and the legacy app-private `Clipy/`.
   Future<void> _deleteReceivedFileIfManaged(String path) async {
     try {
-      final prefixes = <String>[];
+      final roots = <String>[];
       final downloads = await StoragePaths.publicDownloadsDirectory();
-      if (downloads != null) prefixes.add('${downloads.path}/Clipy/');
+      if (downloads != null) roots.add(p.join(downloads.path, 'Clipy'));
       final appDir = await StoragePaths.appStorageDirectory();
-      prefixes.add('${appDir.path}/Clipy/');
-      if (!prefixes.any(path.startsWith)) return;
+      roots.add(p.join(appDir.path, 'Clipy'));
+      if (!roots.any((root) => p.isWithin(root, path))) return;
       final file = File(path);
       if (await file.exists()) {
         await file.delete();

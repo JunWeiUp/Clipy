@@ -83,14 +83,14 @@ Future<void> bootstrapApplication() async {
   if (!Platform.isAndroid) await _attachUi();
 }
 
-bool _uiAttached = false;
+Future<void>? _uiAttachFuture;
 
 /// Start (or resume) the widget tree. Idempotent so repeated `ui.attach`
-/// nudges (Activity recreation, native retries) are harmless.
-Future<void> _attachUi() async {
-  if (_uiAttached) return;
-  _uiAttached = true;
+/// nudges (Activity recreation, native retries) await the single in-flight
+/// attach instead of returning before [MyApp] is mounted.
+Future<void> _attachUi() => _uiAttachFuture ??= _performAttachUi();
 
+Future<void> _performAttachUi() async {
   try {
     await AppLanguageController.instance.init();
     await AppAppearance.instance.init();

@@ -66,15 +66,19 @@ class SyncCrypto {
     final k = key();
     final nonce = _randomNonce();
     final keyBytes = k.bytes;
-    final native = await (SyncCrypto.nativeAesGcm?.call(
-      'seal',
-      keyBytes,
-      nonce,
-      Uint8List.fromList(bytes),
-      null,
-    ));
-    if (native != null) {
-      return base64Encode(native);
+    try {
+      final native = await (SyncCrypto.nativeAesGcm?.call(
+        'seal',
+        keyBytes,
+        nonce,
+        bytes is Uint8List ? bytes : Uint8List.fromList(bytes),
+        null,
+      ));
+      if (native != null) {
+        return base64Encode(native);
+      }
+    } catch (_) {
+      // Fall back to pure-Dart AES-GCM when the native hook throws.
     }
     try {
       final encrypter = enc.Encrypter(enc.AES(k, mode: enc.AESMode.gcm));

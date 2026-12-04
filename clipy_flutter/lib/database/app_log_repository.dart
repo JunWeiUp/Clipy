@@ -27,27 +27,36 @@ class AppLogRepository {
   static final AppLogRepository instance = AppLogRepository._();
 
   static const _maxRows = 2000;
+  static const _trimEveryInserts = 100;
+  int _insertsSinceTrim = 0;
 
   Future<Database> get _db => AppDatabase.instance.database;
 
   Future<void> insert({required String level, required String message}) async {
+    // Never trigger a recursive AppDatabase._open() from early bootstrap or
+    // onUpgrade logging; those lines still go to debugPrint/logcat.
+    if (!AppDatabase.instance.isOpen) return;
     final db = await _db;
     await db.insert('app_logs', {
       'level': level,
       'message': message,
       'created_at': DateTime.now().millisecondsSinceEpoch,
     });
-    await db.rawDelete(
-      '''
-      DELETE FROM app_logs
-      WHERE id NOT IN (
-        SELECT id FROM app_logs
-        ORDER BY id DESC
-        LIMIT ?
-      )
-    ''',
-      [_maxRows],
-    );
+    _insertsSinceTrim++;
+    if (_insertsSinceTrim >= _trimEveryInserts) {
+      _insertsSinceTrim = 0;
+      await db.rawDelete(
+        '''
+        DELETE FROM app_logs
+        WHERE id NOT IN (
+          SELECT id FROM app_logs
+          ORDER BY id DESC
+          LIMIT ?
+        )
+      ''',
+        [_maxRows],
+      );
+    }
   }
 
   Future<List<AppLogRecord>> fetchPage({

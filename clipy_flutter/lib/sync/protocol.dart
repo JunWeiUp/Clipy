@@ -112,6 +112,10 @@ class SyncType {
 /// Max JSON body size (excluding 4-byte length prefix).
 const int syncMaxFrameLength = 2 * 1024 * 1024;
 
+/// Tighter body cap for pre-handshake frames (`hello` / `welcome`) so an
+/// unauthenticated peer cannot force multi-megabyte allocations.
+const int syncMaxHandshakeFrameLength = 64 * 1024;
+
 /// Returns a compact `Uint8List`. Spreading into `[...]` produced a growable
 /// `List<int>` where every byte occupies an 8-byte VM slot — an 8x blowup on
 /// every in-flight frame, the pending queue and each pending_sync BLOB.
@@ -160,4 +164,105 @@ List<int>? syncTryTakeFrame(
   buffer.clear();
   if (rest.isNotEmpty) buffer.add(rest);
   return frame;
+}
+
+/// Cursor-based O(N) frame accumulator that avoids repeated whole-buffer
+/// copies when large frames arrive across many small TCP chunks.
+class SyncFrameBuffer {
+  SyncFrameBuffer({int initialCapacity = 4096})
+    : _buf = Uint8List(initialCapacity);
+
+  static const int _shrinkThreshold = 256 * 1024;
+  static const int _defaultCapacity = 4096;
+
+  Uint8List _buf;
+  int _readOffset = 0;
+  int _writeOffset = 0;
+
+  int get length => _writeOffset - _readOffset;
+  bool get isEmpty => _readOffset == _writeOffset;
+
+  void add(List<int> chunk) {
+    if (chunk.isEmpty) return;
+    final needed = chunk.length;
+    if (_buf.length - _writeOffset < needed) {
+      _compact();
+      if (_buf.length - _writeOffset < needed) {
+        var newCap = _buf.length * 2;
+        final minCap = _writeOffset + needed;
+        while (newCap < minCap) {
+          newCap *= 2;
+        }
+        final grown = Uint8List(newCap);
+        if (_writeOffset > 0) {
+          grown.setRange(0, _writeOffset, _buf, 0);
+        }
+        _buf = grown;
+      }
+    }
+    _buf.setRange(_writeOffset, _writeOffset + needed, chunk);
+    _writeOffset += needed;
+  }
+
+  /// Extracts one complete length-prefixed frame if available.
+  ({Uint8List? frame, bool invalidLength, int badLength}) tryTakeFrame({
+    int maxFrameLength = syncMaxFrameLength,
+  }) {
+    if (length < 4) {
+      return (frame: null, invalidLength: false, badLength: 0);
+    }
+    final frameLen = ByteData.sublistView(
+      _buf,
+      _readOffset,
+      _readOffset + 4,
+    ).getUint32(0, Endian.big);
+    if (frameLen <= 0 || frameLen > maxFrameLength) {
+      clear();
+      return (frame: null, invalidLength: true, badLength: frameLen);
+    }
+    if (length < 4 + frameLen) {
+      return (frame: null, invalidLength: false, badLength: 0);
+    }
+    final start = _readOffset + 4;
+    final end = start + frameLen;
+    final frame = Uint8List.fromList(Uint8List.sublistView(_buf, start, end));
+    _readOffset = end;
+    if (_readOffset == _writeOffset) {
+      _resetOffsets();
+    } else if (_readOffset >= 64 * 1024 && _readOffset >= _buf.length ~/ 2) {
+      _compact();
+    }
+    return (frame: frame, invalidLength: false, badLength: 0);
+  }
+
+  Uint8List takeRemainingBytes() {
+    if (isEmpty) return Uint8List(0);
+    final out = Uint8List.fromList(
+      Uint8List.sublistView(_buf, _readOffset, _writeOffset),
+    );
+    clear();
+    return out;
+  }
+
+  void clear() {
+    _resetOffsets();
+  }
+
+  void _resetOffsets() {
+    _readOffset = 0;
+    _writeOffset = 0;
+    if (_buf.length > _shrinkThreshold) {
+      _buf = Uint8List(_defaultCapacity);
+    }
+  }
+
+  void _compact() {
+    if (_readOffset == 0) return;
+    final remaining = _writeOffset - _readOffset;
+    if (remaining > 0) {
+      _buf.setRange(0, remaining, _buf, _readOffset);
+    }
+    _readOffset = 0;
+    _writeOffset = remaining;
+  }
 }

@@ -25,7 +25,11 @@ class LogManager extends ChangeNotifier {
     if (kDebugMode || console) {
       debugPrint('Clipy $logMessage');
     }
-    unawaited(AppLogRepository.instance.insert(level: level, message: message));
+    unawaited(
+      AppLogRepository.instance
+          .insert(level: level, message: message)
+          .catchError((Object _) {}),
+    );
     _scheduleNotify();
   }
 

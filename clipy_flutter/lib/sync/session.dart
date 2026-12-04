@@ -233,7 +233,7 @@ extension SyncSessionMethods on SyncManager {
     }
 
     // Socket is single-subscription: attach one listener for handshake + session.
-    final buffer = BytesBuilder(copy: false);
+    final buffer = SyncFrameBuffer();
     final firstFrame = Completer<List<int>?>();
     var handshakeDone = false;
     String? adoptedPeerId;
@@ -243,9 +243,15 @@ extension SyncSessionMethods on SyncManager {
       (chunk) {
         if (!handshakeDone) {
           buffer.add(chunk);
-          final frame = syncTryTakeFrame(buffer);
-          if (frame != null && !firstFrame.isCompleted) {
-            firstFrame.complete(frame);
+          final taken = buffer.tryTakeFrame(
+            maxFrameLength: syncMaxHandshakeFrameLength,
+          );
+          if (taken.invalidLength) {
+            if (!firstFrame.isCompleted) firstFrame.complete(null);
+            return;
+          }
+          if (taken.frame != null && !firstFrame.isCompleted) {
+            firstFrame.complete(taken.frame);
           }
           return;
         }
@@ -386,9 +392,12 @@ extension SyncSessionMethods on SyncManager {
 
     final existing = _sessions[env.peerId];
     if (existing != null) {
+      final hasTransferForPeer =
+          _incomingFiles.keys.any((k) => k.$1 == env.peerId) ||
+          _fileAckWaiters.keys.any((k) => k.$1 == env.peerId);
       if (!host.startsWith('relay:') &&
           existing.host.startsWith('relay:') &&
-          (_incomingFiles.isNotEmpty || _fileAckWaiters.isNotEmpty)) {
+          hasTransferForPeer) {
         await subscription.cancel();
         socket.destroy();
         return;
@@ -418,6 +427,7 @@ extension SyncSessionMethods on SyncManager {
       );
       // No await between arbitration and adoption: another handshake must
       // never observe a transient empty slot and choose the crossed socket.
+      existing.writer.close();
       unawaited(existing.subscription?.cancel());
       existing.fileReceiveFlow?.close();
       existing.socket.destroy();
@@ -436,6 +446,17 @@ extension SyncSessionMethods on SyncManager {
       socket: socket,
       isClient: peerId.compareTo(env.peerId) < 0,
       inbound: inbound,
+      onWriteError: (e) {
+        if (identical(_sessions[env.peerId]?.socket, socket)) {
+          unawaited(
+            _closeSession(
+              env.peerId,
+              scheduleReconnect: true,
+              reason: 'socketWriteError($e)',
+            ),
+          );
+        }
+      },
     );
     session.subscription = subscription;
     session.fileReceiveFlow = FileReceiveFlowControl(
@@ -448,8 +469,8 @@ extension SyncSessionMethods on SyncManager {
       },
     );
     // Any leftover bytes after the handshake frame belong to the session.
-    if (buffer.length > 0) {
-      session.buffer.add(buffer.takeBytes());
+    if (!buffer.isEmpty) {
+      session.buffer.add(buffer.takeRemainingBytes());
     }
     _clearMacScreen(env.peerId);
     _sessions[env.peerId] = session;
@@ -508,8 +529,7 @@ extension SyncSessionMethods on SyncManager {
     final data = syncEncodeFrame(env);
     if (data == null) return;
     try {
-      session.socket.add(data);
-      await session.socket.flush();
+      await session.writer.writeAndFlush(data);
       _beginHistoryFetchCatchUp(id);
       appLog(
         'sync.session history.fetch → ${id.substring(0, id.length.clamp(0, 8))}',
@@ -517,32 +537,6 @@ extension SyncSessionMethods on SyncManager {
     } catch (e) {
       appLog('history.fetch send failed: $e', level: 'warning');
     }
-  }
-
-  List<int>? syncTryTakeFrame(BytesBuilder buffer) {
-    final bytes = buffer.toBytes();
-    if (bytes.length < 4) {
-      buffer.clear();
-      buffer.add(bytes);
-      return null;
-    }
-    final length = ByteData.sublistView(
-      Uint8List.fromList(bytes.sublist(0, 4)),
-    ).getUint32(0, Endian.big);
-    if (length <= 0 || length > syncMaxFrameLength) {
-      buffer.clear();
-      return null;
-    }
-    if (bytes.length < 4 + length) {
-      buffer.clear();
-      buffer.add(bytes);
-      return null;
-    }
-    final frame = bytes.sublist(4, 4 + length);
-    final rest = bytes.sublist(4 + length);
-    buffer.clear();
-    if (rest.isNotEmpty) buffer.add(rest);
-    return frame;
   }
 
   void _recordPeer(String id, String name, String host, int peerPort) {
@@ -565,44 +559,91 @@ extension SyncSessionMethods on SyncManager {
     final session = _sessions[peerId];
     if (session == null) return;
     if (session.fileReceiveFlow?.isAtCapacity == true) return;
-    final bytes = session.buffer.takeBytes();
-    var offset = 0;
-    final remaining = BytesBuilder(copy: false);
 
     while (true) {
-      if (bytes.length - offset < 4) {
-        remaining.add(bytes.sublist(offset));
-        break;
-      }
-      final length = ByteData.sublistView(
-        Uint8List.fromList(bytes.sublist(offset, offset + 4)),
-      ).getUint32(0, Endian.big);
-      if (length <= 0 || length > syncMaxFrameLength) {
-        diagnostics.noteError(peerId, 'badFrameLength($length)');
+      final taken = session.buffer.tryTakeFrame();
+      if (taken.invalidLength) {
+        diagnostics.noteError(peerId, 'badFrameLength(${taken.badLength})');
         unawaited(
           _closeSession(
             peerId,
             scheduleReconnect: true,
             keepaliveDriven: true,
-            reason: 'badFrameLength($length)',
+            reason: 'badFrameLength(${taken.badLength})',
           ),
         );
         return;
       }
-      if (bytes.length - offset < 4 + length) {
-        remaining.add(bytes.sublist(offset));
-        break;
-      }
-      final frame = bytes.sublist(offset + 4, offset + 4 + length);
-      offset += 4 + length;
+      final frame = taken.frame;
+      if (frame == null) return;
       _handleFrame(frame, from: peerId, host: session.host);
-      if (session.fileReceiveFlow?.isAtCapacity == true) {
-        remaining.add(bytes.sublist(offset));
-        break;
-      }
+      if (!identical(_sessions[peerId], session)) return;
+      if (session.fileReceiveFlow?.isAtCapacity == true) return;
     }
-    if (remaining.length > 0) {
-      session.buffer.add(remaining.takeBytes());
+  }
+
+  /// Connects to [targetPeerId] via LAN when a direct host is known or via
+  /// relay on demand when the peer is reachable through `relay:`.
+  Future<void> _connectPeer(
+    String targetPeerId, {
+    required String reason,
+    int? runEpoch,
+    String? fallbackHost,
+    int? fallbackPort,
+  }) async {
+    final epoch = runEpoch ?? _runLifecycle.epoch;
+    if (!_isRunCurrent(epoch) || _sessions.containsKey(targetPeerId)) return;
+    final peer = _discoveredPeers[targetPeerId];
+    if (peer != null) {
+      if (peer.host.startsWith('relay:')) {
+        _relay?.openPeer(targetPeerId);
+        return;
+      }
+      await _dial(
+        peer.host,
+        peer.port,
+        reason: reason,
+        peerId: targetPeerId,
+        runEpoch: epoch,
+      );
+      return;
+    }
+    if (fallbackHost != null && fallbackPort != null) {
+      if (fallbackHost.startsWith('relay:')) {
+        _relay?.openPeer(targetPeerId);
+        return;
+      }
+      await _dial(
+        fallbackHost,
+        fallbackPort,
+        reason: reason,
+        peerId: targetPeerId,
+        runEpoch: epoch,
+      );
+      return;
+    }
+    for (final e in await _readEndpointCache()) {
+      if (!_isRunCurrent(epoch)) return;
+      if (e['peerId'] != targetPeerId) continue;
+      final host = e['host'] as String?;
+      final p = e['port'] as int?;
+      if (host == null || p == null) break;
+      if (host.startsWith('relay:')) {
+        _relay?.openPeer(targetPeerId);
+        return;
+      }
+      await _dial(
+        host,
+        p,
+        reason: reason,
+        peerId: targetPeerId,
+        runEpoch: epoch,
+      );
+      return;
+    }
+    if (!_isRunCurrent(epoch)) return;
+    if (_relay?.resolvedPeers.containsKey(targetPeerId) == true) {
+      _relay?.openPeer(targetPeerId);
     }
   }
 
@@ -616,6 +657,7 @@ extension SyncSessionMethods on SyncManager {
     final session = _sessions.remove(peerId);
     if (session == null) return;
     final closedAt = DateTime.now();
+    session.writer.close();
     session.fileReceiveFlow?.close();
     await session.subscription?.cancel();
     try {
@@ -625,9 +667,10 @@ extension SyncSessionMethods on SyncManager {
     // anything sent on it will never return. Clearing allows a reconnect to
     // legitimately redeliver still-pending items.
     _inFlightHashes.remove(peerId);
-    // Mid-transfer file chunks will never arrive on this socket again; drop
-    // the partial receive so the idle timer doesn't hold stale state.
+    // Mid-transfer file chunks and ACKs will never arrive on this socket again;
+    // release partial state and fail outbound ACK waiters immediately.
     _discardIncomingFilesFrom(peerId);
+    _failFileAckWaitersFor(peerId);
     // Persist any buffered fetch catch-up before the socket is gone (ACKs may
     // fail; store still runs).
     await _flushHistoryFetchCatchUp(peerId);
@@ -674,27 +717,15 @@ extension SyncSessionMethods on SyncManager {
       unawaited(() async {
         final reason = await _hasDirectPending(peerId) ? 'direct' : 'reconnect';
         if (!_isRunCurrent(epoch)) return;
-        final peer = _discoveredPeers[peerId];
-        if (peer != null) {
-          await _dial(
-            peer.host,
-            peer.port,
-            reason: reason,
-            peerId: peerId,
-            runEpoch: epoch,
-          );
-          return;
+        final hadEndpoint =
+            _discoveredPeers.containsKey(peerId) ||
+            (_relay?.resolvedPeers.containsKey(peerId) ?? false);
+        await _connectPeer(peerId, reason: reason, runEpoch: epoch);
+        if (!hadEndpoint &&
+            _isRunCurrent(epoch) &&
+            !_sessions.containsKey(peerId)) {
+          triggerCrossBandDiscovery(scanFullSubnet: false);
         }
-        for (final e in await _readEndpointCache()) {
-          if (!_isRunCurrent(epoch)) return;
-          if (e['peerId'] != peerId) continue;
-          final host = e['host'] as String?;
-          final p = e['port'] as int?;
-          if (host == null || p == null) return;
-          await _dial(host, p, reason: reason, peerId: peerId, runEpoch: epoch);
-          return;
-        }
-        triggerCrossBandDiscovery(scanFullSubnet: false);
       }());
     });
   }

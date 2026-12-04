@@ -31,15 +31,21 @@ extension SyncNetworkRecoveryMethods on SyncManager {
       if (!_isRunCurrent(epoch)) return;
       for (final e in captured.entries) {
         final current = _sessions[e.key];
-        if (current != null &&
-            shouldExpireNetworkProbe(
-              capturedConnection: e.value,
-              currentConnection: current,
-              previousPong: pongs[e.key]!,
-              currentPong: current.lastPong,
-              previousInbound: inbound[e.key]!,
-              currentInbound: current.lastInbound,
-            )) {
+        if (current == null) continue;
+        // Never retire a session that is actively backpressuring an inbound
+        // file receive or streaming an outbound file transfer.
+        if (current.fileReceiveFlow?.isPaused == true ||
+            _outgoingFilePeers.contains(e.key)) {
+          continue;
+        }
+        if (shouldExpireNetworkProbe(
+          capturedConnection: e.value,
+          currentConnection: current,
+          previousPong: pongs[e.key]!,
+          currentPong: current.lastPong,
+          previousInbound: inbound[e.key]!,
+          currentInbound: current.lastInbound,
+        )) {
           final at = DateTime.now();
           String ago(DateTime t) =>
               (at.difference(t).inMilliseconds / 1000).toStringAsFixed(1);
@@ -114,15 +120,7 @@ extension SyncNetworkRecoveryMethods on SyncManager {
       final mem = _discoveredPeers[id];
       if (mem != null) {
         cacheDialCount++;
-        unawaited(
-          _dial(
-            mem.host,
-            mem.port,
-            reason: 'cache_dial',
-            peerId: id,
-            runEpoch: epoch,
-          ),
-        );
+        unawaited(_connectPeer(id, reason: 'cache_dial', runEpoch: epoch));
         continue;
       }
       final e = byId[id];
@@ -131,8 +129,17 @@ extension SyncNetworkRecoveryMethods on SyncManager {
       if (host != null && p != null) {
         cacheDialCount++;
         unawaited(
-          _dial(host, p, reason: 'cache_dial', peerId: id, runEpoch: epoch),
+          _connectPeer(
+            id,
+            reason: 'cache_dial',
+            runEpoch: epoch,
+            fallbackHost: host,
+            fallbackPort: p,
+          ),
         );
+      } else if (_relay?.resolvedPeers.containsKey(id) == true) {
+        cacheDialCount++;
+        unawaited(_connectPeer(id, reason: 'cache_dial', runEpoch: epoch));
       }
     }
     appLog('Network restored; authorized cache_dial count=$cacheDialCount');
@@ -152,7 +159,13 @@ extension SyncNetworkRecoveryMethods on SyncManager {
     for (final id in ids) {
       final session = _sessions[id];
       if (session == null) continue;
-      if (session.lastPong.isBefore(stale)) {
+      final transferActive =
+          session.fileReceiveFlow?.isPaused == true ||
+          _outgoingFilePeers.contains(id);
+      final latestActivity = session.lastPong.isAfter(session.lastInbound)
+          ? session.lastPong
+          : session.lastInbound;
+      if (!transferActive && latestActivity.isBefore(stale)) {
         await _closeSession(
           id,
           scheduleReconnect: true,
@@ -161,21 +174,23 @@ extension SyncNetworkRecoveryMethods on SyncManager {
         );
         continue;
       }
-      try {
-        session.socket.add(data);
-      } catch (e) {
-        appLog(
-          'ping send failed to ${id.substring(0, id.length.clamp(0, 8))}: $e',
-          level: 'warning',
-        );
-        await _closeSession(
-          id,
-          scheduleReconnect: true,
-          keepaliveDriven: true,
-          reason: 'pingSendFailed',
-        );
-        continue;
-      }
+      session.writer.enqueue(
+        data,
+        onError: (e) {
+          appLog(
+            'ping send failed to ${id.substring(0, id.length.clamp(0, 8))}: $e',
+            level: 'warning',
+          );
+          unawaited(
+            _closeSession(
+              id,
+              scheduleReconnect: true,
+              keepaliveDriven: true,
+              reason: 'pingSendFailed',
+            ),
+          );
+        },
+      );
       unawaited(_retryStalePendingHistory(id));
     }
   }

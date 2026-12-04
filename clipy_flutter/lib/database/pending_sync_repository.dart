@@ -50,46 +50,54 @@ class PendingSyncRepository {
     if (peerId.isEmpty || hash.isEmpty) return false;
     final db = await _db;
     final cutoff = DateTime.now().subtract(ttl).millisecondsSinceEpoch;
-    await db.delete(_table, where: 'enqueue_at < ?', whereArgs: [cutoff]);
+    final bytes = data is Uint8List ? data : Uint8List.fromList(data);
+    final ts = (enqueueAt ?? DateTime.now()).millisecondsSinceEpoch;
 
-    final existing =
-        Sqflite.firstIntValue(
-          await db.rawQuery(
-            'SELECT COUNT(*) FROM $_table WHERE peer_id = ? AND hash = ?',
-            [peerId, hash],
-          ),
-        ) ??
-        0;
-    if (existing == 0) {
-      final count =
+    return db.transaction((txn) async {
+      await txn.delete(_table, where: 'enqueue_at < ?', whereArgs: [cutoff]);
+
+      final existing =
           Sqflite.firstIntValue(
-            await db.rawQuery(
-              'SELECT COUNT(*) FROM $_table WHERE peer_id = ?',
-              [peerId],
+            await txn.rawQuery(
+              'SELECT COUNT(*) FROM $_table WHERE peer_id = ? AND hash = ?',
+              [peerId, hash],
             ),
           ) ??
           0;
-      if (count >= maxPerPeer) return false;
-    }
+      if (existing == 0) {
+        final count =
+            Sqflite.firstIntValue(
+              await txn.rawQuery(
+                'SELECT COUNT(*) FROM $_table WHERE peer_id = ?',
+                [peerId],
+              ),
+            ) ??
+            0;
+        if (count >= maxPerPeer) return false;
+      }
 
-    final bytes = data is Uint8List ? data : Uint8List.fromList(data);
-    await db.insert(_table, {
-      'peer_id': peerId,
-      'hash': hash,
-      'type': type,
-      'data': bytes,
-      'enqueue_at': (enqueueAt ?? DateTime.now()).millisecondsSinceEpoch,
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
-    return true;
+      await txn.insert(_table, {
+        'peer_id': peerId,
+        'hash': hash,
+        'type': type,
+        'data': bytes,
+        'enqueue_at': ts,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      return true;
+    });
   }
 
   Future<List<PendingSyncFrame>> fetchDue({
     required String peerId,
     Duration ttl = defaultTtl,
+    bool includeData = true,
   }) async {
     final cutoff = DateTime.now().subtract(ttl).millisecondsSinceEpoch;
     final rows = await (await _db).query(
       _table,
+      columns: includeData
+          ? null
+          : const ['peer_id', 'hash', 'type', 'enqueue_at'],
       where: 'peer_id = ? AND enqueue_at >= ?',
       whereArgs: [peerId, cutoff],
       orderBy: 'enqueue_at ASC',

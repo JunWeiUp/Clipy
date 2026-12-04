@@ -633,10 +633,19 @@ class AppStrings {
   String get hideSecret => _t('隐藏密钥', 'Hide secret');
   String get moreActions => _t('更多操作', 'More actions');
   String get filesHint => _t('接收的文件，一处整理。', 'Your received files, together.');
-  String packageSelection(int collected, int synced) => _t(
-    '收集 ${collected == 0 ? "全部" : collected} · 同步 ${synced == 0 ? "全部" : synced}',
-    'Collect ${collected == 0 ? "all" : collected} · Sync ${synced == 0 ? "all" : synced}',
-  );
+  String packageSelection(
+    int collected,
+    int synced, {
+    bool? collectAll,
+    bool? syncAll,
+  }) {
+    final cAll = collectAll ?? (collected == 0);
+    final sAll = syncAll ?? (synced == 0);
+    return _t(
+      '收集 ${cAll ? "全部" : collected} · 同步 ${sAll ? "全部" : synced}',
+      'Collect ${cAll ? "all" : collected} · Sync ${sAll ? "all" : synced}',
+    );
+  }
 
   String _t(String zh, String en) => language == AppLanguage.zh ? zh : en;
 }

@@ -461,6 +461,8 @@ class _NotificationSyncPageState extends State<NotificationSyncPage>
                   l10n.packageSelection(
                     manager.collectedPackages.length,
                     manager.syncedPackages.length,
+                    collectAll: manager.collectAll,
+                    syncAll: manager.syncAll,
                   ),
                   style: Theme.of(context).textTheme.bodySmall,
                 ),

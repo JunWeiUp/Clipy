@@ -8,7 +8,13 @@ extension ScreenControlSync on SyncManager {
     final frame = syncEncodeFrame(
       SyncEnvelope.make(type: 'screen.query', peerId: peerId),
     );
-    if (frame != null) session.socket.add(frame);
+    if (frame != null) {
+      session.writer.enqueue(
+        frame,
+        onError: (e) =>
+            appLog('screen.query send failed: $e', level: 'warning'),
+      );
+    }
   }
 
   void _clearMacScreen(String id) {
@@ -84,7 +90,7 @@ extension ScreenControlSync on SyncManager {
       final response = Completer<String>();
       _screenRequests[env.msgId] = (id, response, state.challenge);
       try {
-        session.socket.add(frame);
+        await session.writer.writeAndFlush(frame);
         return await response.future.timeout(
           const Duration(seconds: 16),
           onTimeout: () => 'notConfirmed',

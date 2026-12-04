@@ -42,10 +42,7 @@ extension SyncReliabilityMethods on SyncManager {
     if (data == null) return;
     final auth = _authIdsForType(env.type);
     final targets = requireAuth
-        ? availablePeers
-              .where((p) => auth.contains(p.peerId))
-              .map((p) => p.peerId)
-              .toList()
+        ? auth.toSet().toList()
         : _discoveredPeers.keys.toList();
 
     if (targets.isEmpty) {
@@ -58,21 +55,30 @@ extension SyncReliabilityMethods on SyncManager {
       return;
     }
 
+    var missingAny = false;
     for (final id in targets) {
+      // Persist BEFORE writing so a sub-millisecond loopback ACK can never
+      // delete a row before it is inserted.
+      if (_isQueueable(env.type)) {
+        await _enqueuePending(data, env.type, id, env.hash);
+      }
       final delivered = await _deliver(
         data,
         type: env.type,
         peerId: id,
         hash: env.hash,
+        alreadyEnqueued: _isQueueable(env.type),
       );
+      if (!delivered && !_discoveredPeers.containsKey(id)) {
+        missingAny = true;
+      }
       appLog(
         'fanout ${env.type} to ${id.substring(0, id.length.clamp(0, 8))}: '
         'session deliver=$delivered',
       );
-      // Mirror Mac: keep encoded frame until ACK after a successful send.
-      if (_isQueueable(env.type) && delivered) {
-        await _enqueuePending(data, env.type, id, env.hash);
-      }
+    }
+    if (missingAny) {
+      triggerCrossBandDiscovery();
     }
   }
 
@@ -82,6 +88,7 @@ extension SyncReliabilityMethods on SyncManager {
     required String peerId,
     String? hash,
     String dialReason = 'deliver',
+    bool alreadyEnqueued = false,
   }) async {
     appLog(
       'deliver type=$type peer=${peerId.substring(0, peerId.length.clamp(0, 8))} '
@@ -90,8 +97,7 @@ extension SyncReliabilityMethods on SyncManager {
     final session = _sessions[peerId];
     if (session != null) {
       try {
-        session.socket.add(data);
-        await session.socket.flush();
+        await session.writer.writeAndFlush(data);
         diagnostics.noteSent(peerId);
         if (_isQueueable(type) && hash != null && hash.isNotEmpty) {
           _inFlightHashes.putIfAbsent(peerId, () => <String>{}).add(hash);
@@ -105,31 +111,12 @@ extension SyncReliabilityMethods on SyncManager {
         );
       }
     }
-    if (_isQueueable(type)) {
+    if (_isQueueable(type) && !alreadyEnqueued) {
       await _enqueuePending(data, type, peerId, hash);
     }
     _relay?.refreshPeers(userInitiated: false);
     final reason = type == SyncType.historyDirect ? 'direct' : dialReason;
-    final peer = _discoveredPeers[peerId];
-    if (peer != null) {
-      if (peer.host.startsWith('relay:')) {
-        _relay?.openPeer(peerId);
-      } else {
-        unawaited(_dial(peer.host, peer.port, reason: reason, peerId: peerId));
-      }
-    } else {
-      unawaited(() async {
-        for (final e in await _readEndpointCache()) {
-          if (e['peerId'] != peerId) continue;
-          final host = e['host'] as String?;
-          final p = e['port'] as int?;
-          if (host == null || p == null) return;
-          await _dial(host, p, reason: reason, peerId: peerId);
-          return;
-        }
-        triggerCrossBandDiscovery(scanFullSubnet: false);
-      }());
-    }
+    unawaited(_connectPeer(peerId, reason: reason));
     _scheduleReconnect(peerId);
     return false;
   }
@@ -214,12 +201,13 @@ extension SyncReliabilityMethods on SyncManager {
         '${skipped > 0 ? ' (skipped $skipped in-flight)' : ''}',
       );
       for (final frame in filtered) {
+        if (!identical(_sessions[peerId], session)) return;
         if (_isQueueable(frame.type) &&
             (_inFlightHashes[peerId]?.contains(frame.hash) ?? false)) {
           continue;
         }
         try {
-          session.socket.add(frame.data);
+          session.writer.enqueue(frame.data);
           diagnostics.noteSent(peerId);
           if (_isQueueable(frame.type)) {
             _inFlightHashes
@@ -243,7 +231,7 @@ extension SyncReliabilityMethods on SyncManager {
         }
       }
       try {
-        await session.socket.flush();
+        await session.writer.flush();
       } catch (_) {}
     }
 
@@ -252,7 +240,9 @@ extension SyncReliabilityMethods on SyncManager {
       final persisted = await PendingTextSyncRepository.instance.fetchByPeer(
         peerId,
       );
+      var sentLegacy = false;
       for (final entry in persisted) {
+        if (!identical(_sessions[peerId], session)) return;
         if (_inFlightHashes[peerId]?.contains(entry.hash) ?? false) continue;
         final payload = _encrypt(entry.data);
         if (payload == null) continue;
@@ -266,15 +256,16 @@ extension SyncReliabilityMethods on SyncManager {
         final data = syncEncodeFrame(env);
         if (data == null) continue;
         try {
-          session.socket.add(data);
-          diagnostics.noteSent(peerId);
-          _inFlightHashes.putIfAbsent(peerId, () => <String>{}).add(entry.hash);
           await PendingSyncRepository.instance.enqueue(
             peerId: peerId,
             hash: entry.hash,
             type: SyncType.history,
             data: data,
           );
+          session.writer.enqueue(data);
+          sentLegacy = true;
+          diagnostics.noteSent(peerId);
+          _inFlightHashes.putIfAbsent(peerId, () => <String>{}).add(entry.hash);
           await PendingTextSyncRepository.instance.removeByHash(entry.hash);
         } catch (e) {
           appLog(
@@ -283,6 +274,11 @@ extension SyncReliabilityMethods on SyncManager {
           );
           return;
         }
+      }
+      if (sentLegacy) {
+        try {
+          await session.writer.flush();
+        } catch (_) {}
       }
     }
 
@@ -295,7 +291,9 @@ extension SyncReliabilityMethods on SyncManager {
         'Flushing ${notifPending.length} pending notification(s) to $peerId',
       );
     }
+    var sentNotifs = false;
     for (final row in notifPending) {
+      if (!identical(_sessions[peerId], session)) return;
       final content = row['content'] as String? ?? '';
       final hash =
           (row['hash'] as String?) ?? (row['notification_id'] as String?) ?? '';
@@ -313,15 +311,16 @@ extension SyncReliabilityMethods on SyncManager {
       final data = syncEncodeFrame(env);
       if (data == null) continue;
       try {
-        session.socket.add(data);
-        diagnostics.noteSent(peerId);
-        _inFlightHashes.putIfAbsent(peerId, () => <String>{}).add(hash);
         await PendingSyncRepository.instance.enqueue(
           peerId: peerId,
           hash: hash,
           type: SyncType.notifPost,
           data: data,
         );
+        session.writer.enqueue(data);
+        sentNotifs = true;
+        diagnostics.noteSent(peerId);
+        _inFlightHashes.putIfAbsent(peerId, () => <String>{}).add(hash);
       } catch (e) {
         appLog(
           'flushPending notif.post send failed to ${peerId.substring(0, peerId.length.clamp(0, 8))}: $e',
@@ -329,6 +328,11 @@ extension SyncReliabilityMethods on SyncManager {
         );
         return;
       }
+    }
+    if (sentNotifs) {
+      try {
+        await session.writer.flush();
+      } catch (_) {}
     }
   }
 
@@ -356,6 +360,7 @@ extension SyncReliabilityMethods on SyncManager {
     final due = await PendingSyncRepository.instance.fetchDue(
       peerId: peerId,
       ttl: SyncManager._pendingTtl,
+      includeData: false,
     );
     final now = DateTime.now();
     final cutoff = now.subtract(SyncManager._pendingAckRetryAge);
@@ -400,6 +405,7 @@ extension SyncReliabilityMethods on SyncManager {
     final due = await PendingSyncRepository.instance.fetchDue(
       peerId: peerId,
       ttl: SyncManager._pendingTtl,
+      includeData: false,
     );
     return due.any((f) => f.type == SyncType.historyDirect);
   }
@@ -413,7 +419,7 @@ extension SyncReliabilityMethods on SyncManager {
       appLog('direct send rejected: sync disabled', level: 'warning');
       return false;
     }
-    final hash = sha256.convert(utf8.encode(content)).toString();
+    final hash = ClipboardManager.computeTextHash(content);
     final payload = _encrypt(content);
     if (payload == null) return false;
     final env = SyncEnvelope.make(
@@ -439,6 +445,7 @@ extension SyncReliabilityMethods on SyncManager {
           peerId: peerId,
           hash: hash,
           dialReason: 'direct',
+          alreadyEnqueued: true,
         );
       },
     );

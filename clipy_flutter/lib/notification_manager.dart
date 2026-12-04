@@ -34,12 +34,16 @@ class NotificationManager {
     'com.clipyclone.clipy_android/permissions',
   );
 
-  List<String> collectedPackages = []; // 收集白名单：空 = 收集全部
-  List<String> syncedPackages = []; // 同步白名单：空 = 同步全部已收集
+  static const _collectAllPrefKey = 'notificationCollectAll';
+  static const _syncAllPrefKey = 'notificationSyncAll';
+
+  bool collectAll = true;
+  bool syncAll = true;
+  List<String> collectedPackages = [];
+  List<String> syncedPackages = [];
   bool isEnabled = false;
   DateTime? lastNotificationReceivedAt;
   DateTime? monitoringStartedAt;
-  bool _suppressBroadcast = false;
 
   final _notificationsChangedController = StreamController<void>.broadcast();
   Stream<void> get onNotificationsChanged =>
@@ -102,15 +106,32 @@ class NotificationManager {
     }
     syncedPackages = prefs.getStringList('notificationSyncedPackages') ?? [];
 
+    // Explicit all-apps flags distinguish "collect/sync all" from an empty
+    // explicit whitelist (which means "none" once the user unchecks every app).
+    if (prefs.containsKey(_collectAllPrefKey)) {
+      collectAll = prefs.getBool(_collectAllPrefKey) ?? true;
+    } else {
+      collectAll = collectedPackages.isEmpty;
+      await prefs.setBool(_collectAllPrefKey, collectAll);
+    }
+    if (prefs.containsKey(_syncAllPrefKey)) {
+      syncAll = prefs.getBool(_syncAllPrefKey) ?? true;
+    } else {
+      syncAll = syncedPackages.isEmpty;
+      await prefs.setBool(_syncAllPrefKey, syncAll);
+    }
+
     if (Platform.isAndroid) {
       _channel.setMethodCallHandler(_handleMethodCall);
       monitoringStartedAt = DateTime.now();
     }
     if (isEnabled) {
-      // 先消费 Kotlin 端在 channel=null 期间（锁屏 / 进程被回收）落盘的通知，
-      // 再 refresh active 通知。两者都走 _handleNotificationPosted，由 upsert 去重保证幂等。
-      unawaited(drainNativePendingPosts());
-      unawaited(refreshActiveNotifications());
+      // 先串行消费 Kotlin 端在 channel=null 期间落盘的通知，再 refresh active，
+      // 避免并发竞争重复广播。
+      unawaited(() async {
+        await drainNativePendingPosts();
+        await refreshActiveNotifications();
+      }());
     }
   }
 
@@ -151,13 +172,14 @@ class NotificationManager {
     }
   }
 
-  Future<void> _handleNotificationPosted(Map<String, dynamic> data) async {
+  Future<void> _handleNotificationPosted(
+    Map<String, dynamic> data, {
+    bool suppressBroadcast = false,
+  }) async {
     if (!isEnabled) return;
 
     final packageName = data['packageName'] as String? ?? '';
-    if (packageName != _selfPackageName &&
-        collectedPackages.isNotEmpty &&
-        !collectedPackages.contains(packageName)) {
+    if (packageName != _selfPackageName && !isPackageCollected(packageName)) {
       return; // 不收集，不入库
     }
 
@@ -182,13 +204,13 @@ class NotificationManager {
     final result = await NotificationRepository.instance.upsert(entry);
     if (result.accepted) {
       lastNotificationReceivedAt = DateTime.now();
-      if (!_suppressBroadcast && _shouldSync(packageName)) {
+      if (!suppressBroadcast && _shouldSync(packageName)) {
         // Replacements (esp. WeChat same-person updates) must dismiss the old
         // peer banner first, otherwise Mac keeps both the previous and the new.
         for (final old in result.replaced) {
           _broadcastDismissForReplaced(old);
         }
-        _broadcastToSync(entry);
+        await _broadcastToSync(entry);
       }
       _notificationsChangedController.add(null);
     }
@@ -196,65 +218,87 @@ class NotificationManager {
 
   bool _shouldSync(String packageName) {
     if (packageName == _selfPackageName) return false;
-    if (syncedPackages.isEmpty) return true; // 空 = 同步全部
+    if (syncAll) return true;
     return syncedPackages.contains(packageName);
   }
 
   Future<void> _handleNotificationRemoved(Map<String, dynamic> data) async {
+    if (!isEnabled) return;
     final key = data['key'] as String?;
     final packageName = data['packageName'] as String? ?? '';
     if (key == null) return;
     await NotificationRepository.instance.removeByNotificationKey(key);
     _notificationsChangedController.add(null);
+    if (!isPackageCollected(packageName) || !_shouldSync(packageName)) {
+      return;
+    }
     // 广播 dismiss 到 Mac
-    SyncManager.instance.broadcastNotificationMessage(
-      type: 'notification/dismiss',
-      content: jsonEncode({
-        'notificationKey': key,
-        'packageName': packageName,
-        'groupKey': null,
-      }),
-      hash: '',
+    unawaited(
+      SyncManager.instance.broadcastNotificationMessage(
+        type: 'notification/dismiss',
+        content: jsonEncode({
+          'notificationKey': key,
+          'packageName': packageName,
+          'groupKey': null,
+        }),
+        hash: '',
+      ),
     );
   }
 
   void _broadcastDismissForReplaced(NotificationEntry old) {
-    NotificationRepository.instance.removePendingSync(old.id);
-    SyncManager.instance.broadcastNotificationMessage(
-      type: 'notification/dismiss',
-      content: jsonEncode({
-        'notificationKey': old.notificationKey,
-        'packageName': old.packageName,
-        'groupKey': old.groupKey,
-      }),
-      hash: '',
+    unawaited(
+      NotificationRepository.instance
+          .removePendingSync(old.id)
+          .catchError((Object _) {}),
+    );
+    unawaited(
+      SyncManager.instance.broadcastNotificationMessage(
+        type: 'notification/dismiss',
+        content: jsonEncode({
+          'notificationKey': old.notificationKey,
+          'packageName': old.packageName,
+          'groupKey': old.groupKey,
+        }),
+        hash: '',
+      ),
     );
   }
 
-  void _broadcastToSync(NotificationEntry entry) {
+  Future<void> _broadcastToSync(NotificationEntry entry) async {
     final payload = entry.toJson();
     payload['extras'] = entry.extras.map(
       (key, value) => MapEntry(key, value?.toString() ?? ''),
     );
     final content = jsonEncode(payload);
-    // Persist to offline delivery queue (removed on ACK from Mac)
-    NotificationRepository.instance.insertPendingSync(
+    // Persist BEFORE broadcasting so a fast ACK cannot run ahead of the insert.
+    await NotificationRepository.instance.insertPendingSync(
       notificationId: entry.id,
       content: content,
       hash: entry.id,
     );
-    SyncManager.instance.broadcastNotificationMessage(
-      type: 'notification/post',
-      content: content,
-      hash: entry.id,
+    unawaited(
+      SyncManager.instance.broadcastNotificationMessage(
+        type: 'notification/post',
+        content: content,
+        hash: entry.id,
+      ),
     );
   }
 
   /// Called when Mac acknowledges receipt of a notification.
   void handleAck(String hash) {
     if (hash.isEmpty) return;
-    NotificationRepository.instance.removePendingSync(hash);
-    NotificationRepository.instance.markSynced(hash);
+    unawaited(
+      NotificationRepository.instance
+          .removePendingSync(hash)
+          .catchError((Object _) {}),
+    );
+    unawaited(
+      NotificationRepository.instance
+          .markSynced(hash)
+          .catchError((Object _) {}),
+    );
     appLog(
       'NotificationManager: ACK received, removed pending sync + marked synced for $hash',
     );
@@ -321,7 +365,7 @@ class NotificationManager {
         'NotificationManager: backfilling ${toBackfill.length} missed notification(s) to sync queue',
       );
       for (final entry in toBackfill) {
-        _broadcastToSync(entry);
+        await _broadcastToSync(entry);
       }
     } catch (e) {
       appLog('NotificationManager: backfill failed: $e', level: 'warning');
@@ -516,7 +560,6 @@ class NotificationManager {
   /// 这样锁屏期间收到、现在还挂在状态栏的通知能在 APP 重开 + Mac 连上后补发。
   Future<void> refreshActiveNotifications() async {
     if (!isEnabled) return;
-    _suppressBroadcast = true;
     try {
       final result = await _channel.invokeMethod<List<dynamic>>(
         'refreshActiveNotifications',
@@ -524,7 +567,10 @@ class NotificationManager {
       if (result == null) return;
       for (final item in result) {
         if (item is Map) {
-          await _handleNotificationPosted(Map<String, dynamic>.from(item));
+          await _handleNotificationPosted(
+            Map<String, dynamic>.from(item),
+            suppressBroadcast: true,
+          );
         }
       }
     } catch (e) {
@@ -532,8 +578,6 @@ class NotificationManager {
         'NotificationManager: error refreshing active notifications: $e',
         level: 'warning',
       );
-    } finally {
-      _suppressBroadcast = false;
     }
     // refresh 把 active 通知写进了历史表，但它们 sync_state=0 且不在 pending 队列里。
     // backfill 会把它们补进 pending_notification_sync + 即时广播给已连接的 Mac。
@@ -656,7 +700,7 @@ class NotificationManager {
   // —— 收集层 ——
   bool isPackageCollected(String packageName) {
     if (packageName == _selfPackageName) return false;
-    if (collectedPackages.isEmpty) return true; // 空 = 收集全部
+    if (collectAll) return true;
     return collectedPackages.contains(packageName);
   }
 
@@ -664,11 +708,12 @@ class NotificationManager {
     if (packageName == _selfPackageName) return;
     final prefs = await SharedPreferences.getInstance();
     var packages = List<String>.from(collectedPackages);
-    if (collectedPackages.isEmpty) {
-      // 从"收集全部"切换到显式列表：需先排除目标
+    if (collectAll) {
       if (!collected) {
+        // Transition from "collect all" to an explicit whitelist excluding target.
         final known = await _knownPackageNames();
         packages = known.where((p) => p != packageName).toList();
+        collectAll = false;
       }
     } else {
       if (collected) {
@@ -676,7 +721,7 @@ class NotificationManager {
       } else {
         packages.remove(packageName);
         // 收集关闭时，同步也一并关闭
-        if (syncedPackages.contains(packageName)) {
+        if (!syncAll && syncedPackages.contains(packageName)) {
           syncedPackages.remove(packageName);
           await prefs.setStringList(
             'notificationSyncedPackages',
@@ -688,6 +733,7 @@ class NotificationManager {
       packages = packages.toSet().toList()..sort();
     }
     collectedPackages = packages;
+    await prefs.setBool(_collectAllPrefKey, collectAll);
     await prefs.setStringList(
       'notificationCollectedPackages',
       collectedPackages,
@@ -698,7 +744,7 @@ class NotificationManager {
   // —— 同步层 ——
   bool isPackageSynced(String packageName) {
     if (packageName == _selfPackageName) return false;
-    if (syncedPackages.isEmpty) return true; // 空 = 同步全部已收集
+    if (syncAll) return true;
     return syncedPackages.contains(packageName);
   }
 
@@ -706,10 +752,11 @@ class NotificationManager {
     if (packageName == _selfPackageName) return;
     final prefs = await SharedPreferences.getInstance();
     var packages = List<String>.from(syncedPackages);
-    if (syncedPackages.isEmpty) {
+    if (syncAll) {
       if (!synced) {
         final known = await _knownPackageNames();
         packages = known.where((p) => p != packageName).toList();
+        syncAll = false;
       }
     } else {
       if (synced) {
@@ -720,21 +767,26 @@ class NotificationManager {
       packages = packages.toSet().toList()..sort();
     }
     syncedPackages = packages;
+    await prefs.setBool(_syncAllPrefKey, syncAll);
     await prefs.setStringList('notificationSyncedPackages', syncedPackages);
     _syncedPackagesChangedController.add(syncedPackages);
   }
 
   // —— 批量操作 ——
   Future<void> collectAllPackages() async {
+    collectAll = true;
     collectedPackages = [];
     final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_collectAllPrefKey, true);
     await prefs.remove('notificationCollectedPackages');
     _collectedPackagesChangedController.add(collectedPackages);
   }
 
   Future<void> syncAllPackages() async {
+    syncAll = true;
     syncedPackages = [];
     final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_syncAllPrefKey, true);
     await prefs.remove('notificationSyncedPackages');
     _syncedPackagesChangedController.add(syncedPackages);
   }

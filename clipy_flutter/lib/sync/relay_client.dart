@@ -385,14 +385,22 @@ class SyncRelayClient {
           case 'peer.down':
             final peer = (event['identity'] as Map)['device'] as String;
             _metadata.remove(peer);
+            _onlineDevices.remove(peer);
+            _lastAnnouncedAt.remove(peer);
             _tunnels.remove(peer)?.close();
+            _notifyPresence();
             break;
           case 'message':
             if (event['offline'] == true) break;
             final peer = event['from'] as String;
-            final info =
-                jsonDecode(utf8.decode(event['data'] as Uint8List))
-                    as Map<String, dynamic>;
+            Map<String, dynamic> info;
+            try {
+              info =
+                  jsonDecode(utf8.decode(event['data'] as Uint8List))
+                      as Map<String, dynamic>;
+            } catch (_) {
+              break;
+            }
             if (info['type'] != 'clipy.presence' ||
                 info['addresses'] is! List ||
                 (info['addresses'] as List).length > 8 ||
@@ -432,7 +440,7 @@ class SyncRelayClient {
             unawaited(() async {
               try {
                 tunnel.stream = await active.acceptStream(event);
-                await _bridge(peer, tunnel);
+                await _bridge(peer, lanId, tunnel);
               } catch (e) {
                 onLog?.call(
                   'Relay v1 inbound stream error peer=${lanId.substring(0, lanId.length.clamp(0, 8))}: ${e.runtimeType}: $e',
@@ -452,6 +460,9 @@ class SyncRelayClient {
       _timer?.cancel();
       _client = null;
       _metadata.clear();
+      _onlineDevices.clear();
+      _lastAnnouncedAt.clear();
+      _presenceKnown = false;
       for (final t in _tunnels.values.toList()) {
         t.close();
       }
@@ -480,10 +491,11 @@ class SyncRelayClient {
 
   Future<void> _open(String peer, Map<String, dynamic> info) async {
     final client = _client;
+    final lanId = _lanPeer(peer);
     if (_stopped ||
         client == null ||
-        _lanPeer(peer) == null ||
-        _hasSession(peer) ||
+        lanId == null ||
+        hasSession(lanId) ||
         _tunnels.containsKey(peer)) {
       return;
     }
@@ -499,13 +511,12 @@ class SyncRelayClient {
             (b[0] == 192 && b[1] == 168))) {
           continue;
         }
-        await tryLan(_lanPeer(peer)!, raw, info['port'] as int);
+        await tryLan(lanId, raw, info['port'] as int);
       }
-      if (_stopped || tunnel.closed || _hasSession(peer)) return;
+      if (_stopped || tunnel.closed || hasSession(lanId)) return;
       tunnel.stream = await client.openStream(peer);
-      await _bridge(peer, tunnel);
+      await _bridge(peer, lanId, tunnel);
     } catch (e) {
-      final lanId = _lanPeer(peer) ?? peer;
       onLog?.call(
         'Relay v1 outbound stream error peer=${lanId.substring(0, lanId.length.clamp(0, 8))}: ${e.runtimeType}: $e',
       );
@@ -515,31 +526,81 @@ class SyncRelayClient {
     }
   }
 
-  Future<void> _bridge(String peer, _RelayTunnel tunnel) async {
-    final stream = tunnel.stream!;
+  Future<(Socket, Socket)> _openVerifiedLoopbackPair() async {
     final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    Socket? local;
+    final unexpected = <Socket>[];
+    late final StreamSubscription<Socket> sub;
+    sub = listener.listen(
+      (candidate) {
+        if (local != null &&
+            candidate.remoteAddress.address ==
+                InternetAddress.loopbackIPv4.address &&
+            candidate.remotePort == local.port &&
+            !accepted.isCompleted) {
+          accepted.complete(candidate);
+        } else {
+          unexpected.add(candidate);
+        }
+      },
+      onError: (Object error, StackTrace st) {
+        if (!accepted.isCompleted) accepted.completeError(error, st);
+      },
+      onDone: () {
+        if (!accepted.isCompleted) {
+          accepted.completeError(StateError('Loopback listener closed'));
+        }
+      },
+    );
     try {
-      final accepted = listener.first;
-      tunnel.local = await Socket.connect(
-        InternetAddress.loopbackIPv4,
-        listener.port,
-      );
-      tunnel.bridge = await accepted;
+      local = await Socket.connect(InternetAddress.loopbackIPv4, listener.port);
+      // Check if our own socket arrived before `local` was assigned.
+      for (var i = 0; i < unexpected.length; i++) {
+        final candidate = unexpected[i];
+        if (candidate.remoteAddress.address ==
+                InternetAddress.loopbackIPv4.address &&
+            candidate.remotePort == local.port) {
+          unexpected.removeAt(i);
+          if (!accepted.isCompleted) accepted.complete(candidate);
+          break;
+        }
+      }
+      for (final stray in unexpected) {
+        stray.destroy();
+      }
+      unexpected.clear();
+      final bridge = await accepted.future.timeout(const Duration(seconds: 2));
+      return (local, bridge);
+    } catch (_) {
+      local?.destroy();
+      for (final stray in unexpected) {
+        stray.destroy();
+      }
+      rethrow;
     } finally {
+      await sub.cancel();
       await listener.close();
     }
-    if (_stopped || tunnel.closed || _hasSession(peer)) return;
-    onSocket(_lanPeer(peer)!, tunnel.local!);
+  }
+
+  Future<void> _bridge(String peer, String lanId, _RelayTunnel tunnel) async {
+    final stream = tunnel.stream!;
+    final (local, bridge) = await _openVerifiedLoopbackPair();
+    tunnel.local = local;
+    tunnel.bridge = bridge;
+    if (_stopped || tunnel.closed || hasSession(lanId)) return;
+    onSocket(lanId, local);
     final upload = () async {
-      await for (final bytes in tunnel.bridge!) {
+      await for (final bytes in bridge) {
         await stream.send(bytes);
       }
     }();
     final download = () async {
       while (!stream.receivedFinal) {
         final bytes = await stream.receive();
-        tunnel.bridge!.add(bytes);
-        await tunnel.bridge!.flush();
+        bridge.add(bytes);
+        await bridge.flush();
       }
     }();
     try {
@@ -778,7 +839,7 @@ class SyncRelayClient {
             unawaited(() async {
               try {
                 tunnel.v2Stream = await active.acceptStream(event);
-                await _bridgeV2(peer, tunnel);
+                await _bridgeV2(peer, lanId, tunnel);
               } catch (e) {
                 onLog?.call(
                   'Relay v2 inbound stream error peer=${lanId.substring(0, lanId.length.clamp(0, 8))}: ${e.runtimeType}: $e',
@@ -829,10 +890,11 @@ class SyncRelayClient {
 
   Future<void> _openV2(String peer, Map<String, dynamic> info) async {
     final pipe = _v2Pipe;
+    final lanId = _lanPeer(peer);
     if (_stopped ||
         pipe == null ||
-        _lanPeer(peer) == null ||
-        _hasSession(peer) ||
+        lanId == null ||
+        hasSession(lanId) ||
         _tunnels.containsKey(peer)) {
       return;
     }
@@ -848,13 +910,12 @@ class SyncRelayClient {
             (b[0] == 192 && b[1] == 168))) {
           continue;
         }
-        await tryLan(_lanPeer(peer)!, raw, info['port'] as int);
+        await tryLan(lanId, raw, info['port'] as int);
       }
-      if (_stopped || tunnel.closed || _hasSession(peer)) return;
+      if (_stopped || tunnel.closed || hasSession(lanId)) return;
       tunnel.v2Stream = await pipe.openStream(peer, topic: 'clipy.sync');
-      await _bridgeV2(peer, tunnel);
+      await _bridgeV2(peer, lanId, tunnel);
     } catch (e) {
-      final lanId = _lanPeer(peer) ?? peer;
       onLog?.call(
         'Relay v2 outbound stream error peer=${lanId.substring(0, lanId.length.clamp(0, 8))}: ${e.runtimeType}: $e',
       );
@@ -864,30 +925,22 @@ class SyncRelayClient {
     }
   }
 
-  Future<void> _bridgeV2(String peer, _RelayTunnel tunnel) async {
+  Future<void> _bridgeV2(String peer, String lanId, _RelayTunnel tunnel) async {
     final stream = tunnel.v2Stream!;
-    final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    try {
-      final accepted = listener.first;
-      tunnel.local = await Socket.connect(
-        InternetAddress.loopbackIPv4,
-        listener.port,
-      );
-      tunnel.bridge = await accepted;
-    } finally {
-      await listener.close();
-    }
-    if (_stopped || tunnel.closed || _hasSession(peer)) return;
-    onSocket(_lanPeer(peer)!, tunnel.local!);
+    final (local, bridge) = await _openVerifiedLoopbackPair();
+    tunnel.local = local;
+    tunnel.bridge = bridge;
+    if (_stopped || tunnel.closed || hasSession(lanId)) return;
+    onSocket(lanId, local);
     final upload = () async {
-      await for (final bytes in tunnel.bridge!) {
+      await for (final bytes in bridge) {
         await stream.send(bytes);
       }
     }();
     final download = () async {
       await for (final bytes in stream.data) {
-        tunnel.bridge!.add(bytes);
-        await tunnel.bridge!.flush();
+        bridge.add(bytes);
+        await bridge.flush();
       }
     }();
     try {

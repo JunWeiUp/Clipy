@@ -55,7 +55,9 @@ class LegacyMigration {
     return {
       'content_hash': entry.contentHash,
       'item_type': entry.item.type,
-      'item_value': entry.item.value.toString(),
+      'item_value': entry.item.type == 'fileURLs'
+          ? jsonEncode(entry.item.value)
+          : entry.item.value.toString(),
       'source_app': entry.sourceApp,
       'created_at': entry.date.millisecondsSinceEpoch,
     };

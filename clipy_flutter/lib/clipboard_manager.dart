@@ -30,6 +30,7 @@ class ClipboardManager with WidgetsBindingObserver, ChangeNotifier {
   /// concurrent remote pushes and restart windows are both covered.
   /// Keep aligned with the macOS side's recentRemoteHashes.
   final List<_RemoteHashEntry> _recentRemoteHashes = [];
+  final List<_RemoteHashEntry> _suppressedSensitiveHashes = [];
   static const int _recentRemoteHashMax = 20;
   static const Duration _recentRemoteHashTtl = Duration(seconds: 60);
 
@@ -59,6 +60,7 @@ class ClipboardManager with WidgetsBindingObserver, ChangeNotifier {
   bool _inBackground = false;
   bool _lifecycleObserverRegistered = false;
   int _windowsClipboardGeneration = 0;
+  int _headlessWriteGeneration = 0;
 
   int get historyLimit => _historyLimit;
   List<String> get excludedApps => List.unmodifiable(_excludedApps);
@@ -352,15 +354,19 @@ class ClipboardManager with WidgetsBindingObserver, ChangeNotifier {
   }
 
   Future<void> _pollClipboardOnce() async {
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    if (data?.text != null && data!.text!.isNotEmpty) {
-      await _processClipboardText(
-        data.text!,
-        recordHistory: _lastText != null,
-        sourceApp: Platform.isMacOS
-            ? 'macOS'
-            : (Platform.isIOS ? 'iOS' : 'Android'),
-      );
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      if (data?.text != null && data!.text!.isNotEmpty) {
+        await _processClipboardText(
+          data.text!,
+          recordHistory: _lastText != null,
+          sourceApp: Platform.isMacOS
+              ? 'macOS'
+              : (Platform.isIOS ? 'iOS' : 'Android'),
+        );
+      }
+    } catch (e) {
+      appLog('Clipboard poll failed: $e', level: 'warning');
     }
   }
 
@@ -370,6 +376,11 @@ class ClipboardManager with WidgetsBindingObserver, ChangeNotifier {
     String? sourceApp,
     bool force = false,
   }) async {
+    final normalizedHash = computeTextHash(text);
+    if (_wasRecentlySensitive(normalizedHash)) {
+      _lastText = text;
+      return;
+    }
     if (text == _lastText && !force) return;
     if (recordHistory) {
       final item = HistoryItem(type: 'text', value: text);
@@ -377,7 +388,7 @@ class ClipboardManager with WidgetsBindingObserver, ChangeNotifier {
         item: item,
         date: DateTime.now(),
         sourceApp: sourceApp,
-        contentHash: _contentHashForItem(item),
+        contentHash: normalizedHash,
       );
       await _addToHistory(entry);
     }
@@ -413,6 +424,57 @@ class ClipboardManager with WidgetsBindingObserver, ChangeNotifier {
       _recentRemoteHashes.removeAt(0);
     }
   }
+
+  void _rememberSensitiveHash(String hash) {
+    _suppressedSensitiveHashes.add(
+      _RemoteHashEntry(hash: hash, at: DateTime.now()),
+    );
+    _pruneSensitiveHashes();
+  }
+
+  bool _wasRecentlySensitive(String hash) {
+    _pruneSensitiveHashes();
+    return _suppressedSensitiveHashes.any((e) => e.hash == hash);
+  }
+
+  void _pruneSensitiveHashes() {
+    final cutoff = DateTime.now().subtract(_recentRemoteHashTtl);
+    _suppressedSensitiveHashes.removeWhere((e) => e.at.isBefore(cutoff));
+    while (_suppressedSensitiveHashes.length > _recentRemoteHashMax) {
+      _suppressedSensitiveHashes.removeAt(0);
+    }
+  }
+
+  /// Copies sensitive or transient text (such as relay invitations or log
+  /// exports) to the system clipboard without storing it in history or
+  /// broadcasting it to peers.
+  Future<void> copySensitiveText(String text) async {
+    final hash = computeTextHash(text);
+    _rememberSensitiveHash(hash);
+    _rememberRemoteHash(hash);
+    _lastText = text;
+    if (Platform.isWindows) {
+      final ok = await _clipboardChannel.invokeMethod<bool>('setText', {
+        'text': text,
+      });
+      if (ok != true) throw StateError('Windows clipboard write failed');
+    } else {
+      await Clipboard.setData(ClipboardData(text: text));
+    }
+  }
+
+  @visibleForTesting
+  Future<void> processClipboardTextForTesting(
+    String text, {
+    bool recordHistory = true,
+    String? sourceApp,
+    bool force = false,
+  }) => _processClipboardText(
+    text,
+    recordHistory: recordHistory,
+    sourceApp: sourceApp,
+    force: force,
+  );
 
   Future<void> _addToHistory(
     HistoryEntry entry, {
@@ -558,10 +620,13 @@ class ClipboardManager with WidgetsBindingObserver, ChangeNotifier {
       // on iOS is deliberately user-driven through the history Copy action.
       return;
     }
+    final generation = ++_headlessWriteGeneration;
     if (text.length <= _headlessClipboardPrefsMaxChars) {
       try {
         final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(_headlessClipboardKey, text);
+        if (generation == _headlessWriteGeneration) {
+          await prefs.setString(_headlessClipboardKey, text);
+        }
       } catch (e) {
         appLog('headless clipboard prefs write failed: $e', level: 'warning');
       }
@@ -572,10 +637,12 @@ class ClipboardManager with WidgetsBindingObserver, ChangeNotifier {
           .invokeMethod<bool>('setText', {'text': text})
           .timeout(const Duration(milliseconds: 400), onTimeout: () => false);
       if (native == true) {
-        try {
-          final prefs = await SharedPreferences.getInstance();
-          await prefs.remove(_headlessClipboardKey);
-        } catch (_) {}
+        if (generation == _headlessWriteGeneration) {
+          try {
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.remove(_headlessClipboardKey);
+          } catch (_) {}
+        }
         return;
       }
     } catch (e) {
@@ -680,13 +747,20 @@ class ClipboardManager with WidgetsBindingObserver, ChangeNotifier {
 
   void Function()? onHistoryChanged;
 
+  /// Canonical normalized SHA-256 hash shared by history deduplication and
+  /// direct/automatic text sync across all platforms.
+  static String computeTextHash(String text) {
+    final normalized = text
+        .trim()
+        .replaceAll('\r\n', '\n')
+        .replaceAll('\r', '\n');
+    return sha256.convert(utf8.encode(normalized)).toString();
+  }
+
   String? _contentHashForItem(HistoryItem item) {
     switch (item.type) {
       case 'text':
-        final text = (item.value as String).trim();
-        final normalized = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-        final bytes = utf8.encode(normalized);
-        return sha256.convert(bytes).toString();
+        return computeTextHash(item.value as String);
       default:
         final bytes = utf8.encode(jsonEncode(item.toJson()));
         return sha256.convert(bytes).toString();

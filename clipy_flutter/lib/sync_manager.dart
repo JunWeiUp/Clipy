@@ -34,6 +34,7 @@ import 'sync/file_send_cancellation.dart';
 import 'sync/discovery_refresh.dart';
 import 'sync/session_policy.dart';
 import 'sync/file_receive_flow_control.dart';
+import 'sync/socket_writer.dart';
 
 export 'sync/protocol.dart' show SyncEnvelope, SyncType;
 
@@ -159,7 +160,8 @@ class _Session {
   final String host;
   final int port;
   final Socket socket;
-  final BytesBuilder buffer = BytesBuilder(copy: false);
+  final SyncSocketWriter writer;
+  final SyncFrameBuffer buffer = SyncFrameBuffer();
   DateTime lastPong = DateTime.now();
   // Diagnostics only: session age / last inbound bytes for close-reason logs.
   final DateTime createdAt = DateTime.now();
@@ -175,7 +177,8 @@ class _Session {
     required this.socket,
     required this.isClient,
     required this.inbound,
-  });
+    void Function(Object error)? onWriteError,
+  }) : writer = SyncSocketWriter(socket, onWriteError: onWriteError);
 }
 
 /// Buffers `history` frames after we send `history.fetch`, so catch-up can
@@ -236,9 +239,12 @@ class SyncManager with WidgetsBindingObserver {
   /// half the per-frame overhead of the old 512 KiB size.
   static const int fileChunkSize = 1024 * 1024;
   static const int fileMaxBytes = 1024 * 1024 * 1024;
+  static const int _maxIncomingFilesPerPeer = 4;
+  static const int _maxIncomingFilesTotal = 8;
+  static const int _maxIncomingAggregateBytes = 2 * 1024 * 1024 * 1024;
   static const Duration _fileIncomingIdleTimeout = Duration(minutes: 2);
-  final Map<String, _IncomingFileTransfer> _incomingFiles = {};
-  final Map<String, Completer<bool>> _fileAckWaiters = {};
+  final Map<(String, String), _IncomingFileTransfer> _incomingFiles = {};
+  final Map<(String, String), Completer<bool>> _fileAckWaiters = {};
   final Map<String, FileSendCancellation> _outgoingFileCancellations = {};
   final Set<String> _outgoingFilePeers = {};
 
@@ -487,15 +493,18 @@ class SyncManager with WidgetsBindingObserver {
     SyncCrypto.nativeAesGcm = (op, key, nonce, plain, sealed) async {
       if (unavailable) return null;
       try {
-        final out = await _syncCryptoChannel.invokeListMethod<int>(op, {
+        return await _syncCryptoChannel.invokeMethod<Uint8List>(op, {
           'key': key,
           'nonce': nonce,
           if (plain != null) 'plain': plain,
           if (sealed != null) 'sealed': sealed,
         });
-        return out == null ? null : Uint8List.fromList(out);
-      } catch (_) {
+      } on MissingPluginException {
         unavailable = true;
+        return null;
+      } catch (_) {
+        // Transient native error (e.g. corrupt ciphertext tag): fall back to
+        // pure Dart for this call without permanently disabling the fast path.
         return null;
       }
     };
@@ -650,12 +659,7 @@ class SyncManager with WidgetsBindingObserver {
         );
         busy = true;
         needDiscovery = true;
-        final cached = _discoveredPeers[id];
-        if (cached != null) {
-          unawaited(
-            _dial(cached.host, cached.port, reason: 'syncTick', peerId: id),
-          );
-        }
+        unawaited(_connectPeer(id, reason: 'syncTick'));
       }
     }
     if (needDiscovery) {
@@ -809,6 +813,7 @@ class SyncManager with WidgetsBindingObserver {
     if (_runLifecycle.isActive && _server != null) return;
     appLog('SyncManager v3 starting...');
     final epoch = _runLifecycle.begin();
+    unawaited(_sweepOrphanedPartFiles());
     unawaited(PendingSyncRepository.instance.cleanOld());
     unawaited(PendingTextSyncRepository.instance.cleanOld());
     unawaited(NotificationRepository.instance.cleanOldPendingSync());
@@ -911,8 +916,8 @@ class SyncManager with WidgetsBindingObserver {
     for (final id in _sessions.keys.toList()) {
       _discardIncomingFilesFrom(id);
     }
-    for (final id in _incomingFiles.keys.toList()) {
-      _discardIncomingFile(id);
+    for (final key in _incomingFiles.keys.toList()) {
+      _discardIncomingFile(key);
     }
     for (final waiter in _fileAckWaiters.values) {
       if (!waiter.isCompleted) waiter.complete(false);
@@ -922,6 +927,7 @@ class SyncManager with WidgetsBindingObserver {
     for (final entry in closingSessions.entries) {
       _clearMacScreen(entry.key);
       final s = entry.value;
+      s.writer.close();
       s.fileReceiveFlow?.close();
       await s.subscription?.cancel();
       try {

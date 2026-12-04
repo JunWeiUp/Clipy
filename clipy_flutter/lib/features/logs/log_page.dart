@@ -1,7 +1,7 @@
 import '../../ui/windows_title_bar.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'package:clipy_flutter/clipboard_manager.dart';
 import 'package:clipy_flutter/log_manager.dart';
 import 'package:clipy_flutter/app_localizations.dart';
 import '../../ui/app_components.dart';
@@ -129,7 +129,9 @@ class _LogPageState extends State<LogPage> {
                 offset += page.length;
                 if (page.isEmpty) break;
               }
-              await Clipboard.setData(ClipboardData(text: buffer.toString()));
+              await ClipboardManager.instance.copySensitiveText(
+                buffer.toString(),
+              );
               if (context.mounted) {
                 ScaffoldMessenger.of(
                   context,

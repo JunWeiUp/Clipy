@@ -9,14 +9,29 @@ class AppDatabase {
   static final AppDatabase instance = AppDatabase._();
 
   static const _dbName = 'clipy.db';
-  static const schemaVersion = 6;
+  static const schemaVersion = 7;
 
   Database? _db;
+  Future<Database>? _opening;
+
+  /// True once the SQLite handle is ready for queries without triggering open.
+  bool get isOpen => _db != null;
 
   Future<Database> get database async {
     if (_db != null) return _db!;
-    _db = await _open();
-    return _db!;
+    final inflight = _opening;
+    if (inflight != null) return inflight;
+    final opening = _open();
+    _opening = opening;
+    try {
+      final db = await opening;
+      _db = db;
+      return db;
+    } finally {
+      if (identical(_opening, opening)) {
+        _opening = null;
+      }
+    }
   }
 
   Future<Database> _open() async {
@@ -75,8 +90,14 @@ class AppDatabase {
         if (oldVersion < 6) {
           await _createPendingSyncTable(db);
         }
+        if (oldVersion < 7) {
+          await _createNotificationSecondaryIndexes(db);
+        }
       },
     );
+    // Expose `_db` before running LegacyMigration so log writes inside
+    // migration never recursively re-enter `_open()`.
+    _db = db;
     await LegacyMigration.runIfNeeded(db);
     return db;
   }
@@ -120,6 +141,7 @@ class AppDatabase {
     await db.execute(
       'CREATE INDEX idx_notifications_post_time ON notifications(post_time DESC)',
     );
+    await _createNotificationSecondaryIndexes(db);
 
     await db.execute('''
       CREATE TABLE file_transfers (
@@ -174,6 +196,15 @@ class AppDatabase {
     );
 
     await _createPendingSyncTable(db);
+  }
+
+  static Future<void> _createNotificationSecondaryIndexes(Database db) async {
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_notifications_key ON notifications(notification_key)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_notifications_sync_state ON notifications(sync_state, post_time)',
+    );
   }
 
   static Future<void> _createPendingSyncTable(Database db) async {

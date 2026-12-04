@@ -264,7 +264,7 @@ class _HomePageState extends State<HomePage>
       if (!mounted || revision != _presentationRevision || mode == null) return;
       setState(() {
         _quickPanel = mode == 'quick';
-        if (_quickPanel) _captureResult = null;
+        if (mode != 'capture') _captureResult = null;
       });
     } catch (_) {
       /* Older runners can still deliver explicit presentation events. */
@@ -386,6 +386,7 @@ class _HomePageState extends State<HomePage>
         png,
       );
       if (mounted) {
+        _presentationRevision++;
         setState(() {
           _quickPanel = false;
           _captureResult = (path: result.path, copied: result.copied);

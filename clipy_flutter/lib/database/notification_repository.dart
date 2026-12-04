@@ -53,9 +53,15 @@ class NotificationRepository {
       _database ?? await AppDatabase.instance.database;
 
   NotificationEntry _fromRow(Map<String, Object?> row) {
-    final extras = Map<String, dynamic>.from(
-      jsonDecode(row['extras_json'] as String? ?? '{}') as Map,
-    );
+    Map<String, dynamic> extras = const {};
+    try {
+      final decoded = jsonDecode(row['extras_json'] as String? ?? '{}');
+      if (decoded is Map) {
+        extras = Map<String, dynamic>.from(decoded);
+      }
+    } catch (_) {
+      extras = const {};
+    }
     final archivedCol = (row['is_archived'] as int? ?? 0) == 1;
     final archivedExtra =
         extras['clipyArchived'] == true ||
@@ -124,87 +130,92 @@ class NotificationRepository {
   Future<NotificationUpsertResult> upsert(NotificationEntry entry) async {
     if (_isEmpty(entry)) return NotificationUpsertResult.rejected;
     final db = await _db;
-    final replaced = <NotificationEntry>[];
+    return db.transaction((txn) async {
+      final replaced = <NotificationEntry>[];
 
-    final byId = await db.query(
-      'notifications',
-      where: 'id = ?',
-      whereArgs: [entry.id],
-      limit: 1,
-    );
-    if (byId.isNotEmpty) {
-      final existing = _fromRow(byId.first);
-      if (_isDuplicate(existing, entry)) {
-        return NotificationUpsertResult.rejected;
-      }
-      await db.update(
+      final byId = await txn.query(
         'notifications',
-        _toRow(entry),
         where: 'id = ?',
         whereArgs: [entry.id],
-      );
-      return const NotificationUpsertResult(accepted: true);
-    }
-
-    // Same notification slot (stable Android sbn.key).
-    final key = entry.notificationKey;
-    if (key != null && key.isNotEmpty) {
-      final byKey = await db.query(
-        'notifications',
-        where: 'notification_key = ?',
-        whereArgs: [key],
         limit: 1,
       );
-      if (byKey.isNotEmpty) {
-        final existing = _fromRow(byKey.first);
+      if (byId.isNotEmpty) {
+        final existing = _fromRow(byId.first);
         if (_isDuplicate(existing, entry)) {
           return NotificationUpsertResult.rejected;
         }
-        if (entry.packageName == wechatPackageName) {
-          // Keep prior WeChat message as archived history; free the live key.
-          await _archiveInPlace(db, existing);
-        } else {
-          replaced.add(existing);
-          await db.delete(
-            'notifications',
-            where: 'id = ?',
-            whereArgs: [existing.id],
-          );
+        await txn.update(
+          'notifications',
+          _toRow(entry),
+          where: 'id = ?',
+          whereArgs: [entry.id],
+        );
+        return const NotificationUpsertResult(accepted: true);
+      }
+
+      // Same notification slot (stable Android sbn.key).
+      final key = entry.notificationKey;
+      if (key != null && key.isNotEmpty) {
+        final byKey = await txn.query(
+          'notifications',
+          where: 'notification_key = ?',
+          whereArgs: [key],
+          limit: 1,
+        );
+        if (byKey.isNotEmpty) {
+          final existing = _fromRow(byKey.first);
+          if (_isDuplicate(existing, entry)) {
+            return NotificationUpsertResult.rejected;
+          }
+          if (entry.packageName == wechatPackageName) {
+            // Keep prior WeChat message as archived history; free the live key.
+            await _archiveInPlace(txn, existing);
+          } else {
+            replaced.add(existing);
+            await txn.delete(
+              'notifications',
+              where: 'id = ?',
+              whereArgs: [existing.id],
+            );
+          }
         }
       }
-    }
 
-    final dupRows = await db.query(
-      'notifications',
-      where: 'package_name = ?',
-      whereArgs: [entry.packageName],
-      orderBy: 'post_time DESC',
-      limit: 50,
-    );
-    for (final row in dupRows) {
-      final existing = _fromRow(row);
-      if (_isDuplicate(existing, entry)) {
-        // Exact content re-send — ignore. Never delete archived WeChat history.
-        return NotificationUpsertResult.rejected;
+      final dupRows = await txn.query(
+        'notifications',
+        where: 'package_name = ?',
+        whereArgs: [entry.packageName],
+        orderBy: 'post_time DESC',
+        limit: 50,
+      );
+      for (final row in dupRows) {
+        final existing = _fromRow(row);
+        if (_isDuplicate(existing, entry)) {
+          // Exact content re-send — ignore. Never delete archived WeChat history.
+          return NotificationUpsertResult.rejected;
+        }
       }
-    }
 
-    await db.insert(
-      'notifications',
-      _toRow(entry),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
-    _insertsSinceTrim++;
-    if (_insertsSinceTrim >= 50) {
-      _insertsSinceTrim = 0;
-      await _trimToLimit(db);
-    }
-    return NotificationUpsertResult(accepted: true, replaced: replaced);
+      await txn.insert(
+        'notifications',
+        _toRow(entry),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      _insertsSinceTrim++;
+      if (_insertsSinceTrim >= 50) {
+        _insertsSinceTrim = 0;
+        await _trimToLimit(txn);
+      }
+      return NotificationUpsertResult(accepted: true, replaced: replaced);
+    });
   }
 
   /// Detach a live notification slot so a newer WeChat update can use the same
   /// Android key, while keeping the old message as a distinct history row.
-  Future<void> _archiveInPlace(Database db, NotificationEntry existing) async {
+  Future<void> _archiveInPlace(
+    DatabaseExecutor db,
+    NotificationEntry existing,
+  ) async {
     if (existing.isArchived) return;
     final archived = existing.copyWith(
       notificationKey: 'clipy-archived:${existing.id}',
@@ -218,7 +229,7 @@ class NotificationRepository {
     );
   }
 
-  Future<void> _trimToLimit(Database db) async {
+  Future<void> _trimToLimit(DatabaseExecutor db) async {
     final thresholdRow = await db.rawQuery(
       'SELECT post_time FROM notifications ORDER BY post_time DESC LIMIT 1 OFFSET ?',
       [maxRows],

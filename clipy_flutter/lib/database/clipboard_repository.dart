@@ -131,7 +131,7 @@ class ClipboardRepository {
   Future<HistoryEntry?> latestEntry() async {
     final rows = await (await _db).query(
       'clipboard_history',
-      orderBy: 'created_at DESC',
+      orderBy: 'created_at DESC, id DESC',
       limit: 1,
     );
     if (rows.isEmpty) return null;
@@ -201,7 +201,9 @@ class ClipboardRepository {
         final result = await txn.insert('clipboard_history', {
           'content_hash': entry.contentHash,
           'item_type': entry.item.type,
-          'item_value': entry.item.value.toString(),
+          'item_value': entry.item.type == 'fileURLs'
+              ? jsonEncode(entry.item.value)
+              : entry.item.value.toString(),
           'source_app': entry.sourceApp,
           'created_at': entry.date.millisecondsSinceEpoch,
         }, conflictAlgorithm: ConflictAlgorithm.ignore);
@@ -222,7 +224,7 @@ class ClipboardRepository {
         '''
         SELECT item_value FROM clipboard_history
         WHERE item_type = 'image' AND id NOT IN (
-          SELECT id FROM clipboard_history ORDER BY created_at DESC LIMIT ?
+          SELECT id FROM clipboard_history ORDER BY created_at DESC, id DESC LIMIT ?
         )
       ''',
         [limit],
@@ -230,7 +232,7 @@ class ClipboardRepository {
       await txn.rawDelete(
         '''
         DELETE FROM clipboard_history WHERE id NOT IN (
-          SELECT id FROM clipboard_history ORDER BY created_at DESC LIMIT ?
+          SELECT id FROM clipboard_history ORDER BY created_at DESC, id DESC LIMIT ?
         )
       ''',
         [limit],
@@ -278,11 +280,24 @@ class ClipboardRepository {
   /// history.fetch replay idempotent without N individual lookups.
   Future<Set<String>> existingHashes(List<String> hashes) async {
     if (hashes.isEmpty) return {};
-    final placeholders = List.filled(hashes.length, '?').join(',');
-    final rows = await (await _db).rawQuery(
-      'SELECT content_hash FROM clipboard_history WHERE content_hash IN ($placeholders)',
-      hashes,
-    );
-    return rows.map((r) => r['content_hash']).whereType<String>().toSet();
+    final db = await _db;
+    final found = <String>{};
+    const chunkSize = 500;
+    for (var i = 0; i < hashes.length; i += chunkSize) {
+      final slice = hashes.sublist(
+        i,
+        i + chunkSize > hashes.length ? hashes.length : i + chunkSize,
+      );
+      final placeholders = List.filled(slice.length, '?').join(',');
+      final rows = await db.rawQuery(
+        'SELECT content_hash FROM clipboard_history WHERE content_hash IN ($placeholders)',
+        slice,
+      );
+      for (final row in rows) {
+        final hash = row['content_hash'];
+        if (hash is String) found.add(hash);
+      }
+    }
+    return found;
   }
 }

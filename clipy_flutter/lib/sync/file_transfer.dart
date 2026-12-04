@@ -33,9 +33,9 @@ extension SyncFileTransferMethods on SyncManager {
       return false;
     }
     _outgoingFilePeers.add(peerId);
-    Future<void>? pendingFlush;
     final cancellation = FileSendCancellation();
     _outgoingFileCancellations[fileId] = cancellation;
+    final ackKey = (peerId, fileId);
     var length = 0;
     var sentBytes = 0;
     final fileName = file.uri.pathSegments.last;
@@ -87,7 +87,7 @@ extension SyncFileTransferMethods on SyncManager {
         return false;
       }
       final waiter = Completer<bool>();
-      _fileAckWaiters[fileId] = waiter;
+      _fileAckWaiters[ackKey] = waiter;
 
       final meta = jsonEncode({
         'fileId': fileId,
@@ -99,27 +99,26 @@ extension SyncFileTransferMethods on SyncManager {
       });
       final metaPayload = _encrypt(meta);
       if (metaPayload == null) {
-        _fileAckWaiters.remove(fileId);
+        _fileAckWaiters.remove(ackKey);
         emit(0, failed: true);
         return false;
       }
       final metaFrame = syncEncodeFrame(
         SyncEnvelope.make(
           type: SyncType.fileMeta,
-          peerId: peerId,
+          peerId: this.peerId,
           name: displayName,
           hash: sha256Hex,
           payload: metaPayload,
         ),
       );
       if (metaFrame == null) {
-        _fileAckWaiters.remove(fileId);
+        _fileAckWaiters.remove(ackKey);
         emit(0, failed: true);
         return false;
       }
       cancellation.check();
-      session.socket.add(metaFrame);
-      await cancellation.wait(pendingFlush = session.socket.flush());
+      await cancellation.wait(session.writer.writeAndFlush(metaFrame));
 
       final raf = await file.open();
       try {
@@ -144,7 +143,7 @@ extension SyncFileTransferMethods on SyncManager {
             ..add(data);
           final payload = await _crypto.encryptBytes(plain.toBytes());
           if (payload == null) {
-            _fileAckWaiters.remove(fileId);
+            _fileAckWaiters.remove(ackKey);
             emit(0, failed: true);
             return false;
           }
@@ -155,29 +154,29 @@ extension SyncFileTransferMethods on SyncManager {
               // Deterministic msgId = fileId so the receiver can route chunks
               // even with concurrent transfers from the same peer.
               msgId: fileId,
-              peerId: peerId,
+              peerId: this.peerId,
               name: displayName,
               ts: DateTime.now().millisecondsSinceEpoch / 1000.0,
               payload: payload,
             ),
           );
           if (frame == null) {
-            _fileAckWaiters.remove(fileId);
+            _fileAckWaiters.remove(ackKey);
             emit(0, failed: true);
             return false;
           }
           cancellation.check();
-          session.socket.add(frame);
+          session.writer.enqueue(frame);
           outstanding += frame.length;
           if (outstanding >= outstandingLimit) {
-            await cancellation.wait(pendingFlush = session.socket.flush());
+            await cancellation.wait(session.writer.flush());
             outstanding = 0;
           }
           sentChunks++;
           sentBytes = (sentChunks * chunkSize).clamp(0, length);
           emit((sentChunks * chunkSize).clamp(0, length) / length);
         }
-        await cancellation.wait(pendingFlush = session.socket.flush());
+        await cancellation.wait(session.writer.flush());
       } finally {
         await raf.close();
       }
@@ -220,16 +219,7 @@ extension SyncFileTransferMethods on SyncManager {
       emit(1, failed: true);
       return false;
     } finally {
-      // Cancellation interrupts our wait, not IOSink's flush. Do not permit a
-      // retry to write to that same sink while it is still bound to the flush.
-      if (pendingFlush != null) {
-        try {
-          await pendingFlush;
-        } catch (_) {
-          /* Original error is reported above. */
-        }
-      }
-      _fileAckWaiters.remove(fileId);
+      _fileAckWaiters.remove(ackKey);
       _outgoingFileCancellations.remove(fileId);
       _outgoingFilePeers.remove(peerId);
     }
@@ -251,36 +241,7 @@ extension SyncFileTransferMethods on SyncManager {
       if (session != null) return session;
       if (!dialed) {
         dialed = true;
-        final peer = _discoveredPeers[peerId];
-        if (peer != null) {
-          unawaited(
-            _dial(
-              peer.host,
-              peer.port,
-              reason: 'direct',
-              peerId: peerId,
-              runEpoch: epoch,
-            ),
-          );
-        } else {
-          unawaited(() async {
-            for (final e in await _readEndpointCache()) {
-              if (!_isRunCurrent(epoch)) return;
-              if (e['peerId'] != peerId) continue;
-              final host = e['host'] as String?;
-              final p = e['port'] as int?;
-              if (host == null || p == null) return;
-              await _dial(
-                host,
-                p,
-                reason: 'direct',
-                peerId: peerId,
-                runEpoch: epoch,
-              );
-              return;
-            }
-          }());
-        }
+        unawaited(_connectPeer(peerId, reason: 'direct', runEpoch: epoch));
       }
       await Future.delayed(const Duration(milliseconds: 200));
     }
@@ -326,9 +287,21 @@ extension SyncFileTransferMethods on SyncManager {
     final name = meta['name'] as String? ?? '';
     final size = meta['size'] as int? ?? -1;
     final chunkSize = meta['chunkSize'] as int? ?? 0;
-    final chunks = meta['chunks'] as int? ?? 0;
-    final sha256Hex = meta['sha256'] as String? ?? '';
-    if (fileId.isEmpty || name.isEmpty || size < 0 || chunkSize <= 0) return;
+    final chunks = meta['chunks'] as int? ?? -1;
+    final sha256Hex = (meta['sha256'] as String? ?? '').toLowerCase();
+    if (fileId.isEmpty ||
+        fileId.length > 128 ||
+        name.isEmpty ||
+        size < 0 ||
+        chunkSize <= 0 ||
+        chunkSize > SyncManager.fileChunkSize ||
+        chunks < 0 ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(sha256Hex)) {
+      if (fileId.isNotEmpty) {
+        _sendFileAck(from, fileId: fileId, ok: false, error: 'invalidMeta');
+      }
+      return;
+    }
     if (size > SyncManager.fileMaxBytes) {
       appLog(
         'file.meta rejected (too large): $name ($size bytes)',
@@ -337,7 +310,35 @@ extension SyncFileTransferMethods on SyncManager {
       _sendFileAck(from, fileId: fileId, ok: false, error: 'tooLarge');
       return;
     }
-    if (sha256Hex.isEmpty) return;
+    final expectedChunks = size == 0 ? 0 : (size + chunkSize - 1) ~/ chunkSize;
+    if (chunks != expectedChunks) {
+      appLog(
+        'file.meta rejected (chunk count mismatch): $name chunks=$chunks expected=$expectedChunks',
+        level: 'warning',
+      );
+      _sendFileAck(from, fileId: fileId, ok: false, error: 'invalidMeta');
+      return;
+    }
+    final key = (from, fileId);
+    var peerActive = 0;
+    var totalActive = 0;
+    var aggregateBytes = 0;
+    for (final entry in _incomingFiles.entries) {
+      if (entry.key == key) continue;
+      totalActive++;
+      aggregateBytes += entry.value.fileSize;
+      if (entry.key.$1 == from) peerActive++;
+    }
+    if (peerActive >= SyncManager._maxIncomingFilesPerPeer ||
+        totalActive >= SyncManager._maxIncomingFilesTotal ||
+        aggregateBytes + size > SyncManager._maxIncomingAggregateBytes) {
+      appLog(
+        'file.meta rejected (transfer cap): peer=$peerActive total=$totalActive bytes=$aggregateBytes+$size',
+        level: 'warning',
+      );
+      _sendFileAck(from, fileId: fileId, ok: false, error: 'tooManyTransfers');
+      return;
+    }
     final receiveDir = _syncReceiveDirectory();
     if (receiveDir == null) {
       appLog('file.meta receive dir unavailable', level: 'error');
@@ -347,13 +348,18 @@ extension SyncFileTransferMethods on SyncManager {
 
     // Register state synchronously — meta and the first chunk usually arrive
     // back-to-back, and an async gap here would drop the chunk.
-    _discardIncomingFile(fileId);
-    final partFile = File('${receiveDir.path}/.incoming-$fileId.part');
+    _discardIncomingFile(key);
+    // Always generate a local UUID for the staging filename so untrusted
+    // remote fileIds can never traverse outside receiveDir.
+    final partFile = File(
+      '${receiveDir.path}/.incoming-${const Uuid().v4()}.part',
+    );
     RandomAccessFile? raf;
     try {
       partFile.writeAsBytesSync([], flush: true);
       raf = partFile.openSync(mode: FileMode.append);
     } catch (e) {
+      unawaited(_deleteQuietly(partFile));
       appLog('file.meta part file unavailable: $e', level: 'error');
       _sendFileAck(from, fileId: fileId, ok: false, error: 'ioError');
       return;
@@ -362,15 +368,15 @@ extension SyncFileTransferMethods on SyncManager {
       peerId: from,
       senderName: env.name ?? from.substring(0, from.length.clamp(0, 8)),
       fileId: fileId,
-      fileName: _sanitizeFileName(name),
+      fileName: syncSanitizeFileName(name),
       fileSize: size,
       chunkSize: chunkSize,
       chunkCount: chunks,
       sha256Hex: sha256Hex,
       partFile: partFile,
     )..raf = raf;
-    _incomingFiles[fileId] = incoming;
-    _armIncomingIdleTimer(fileId);
+    _incomingFiles[key] = incoming;
+    _armIncomingIdleTimer(key);
     _fileProgressController.add(
       FileProgress(
         fileId: fileId,
@@ -383,7 +389,7 @@ extension SyncFileTransferMethods on SyncManager {
     );
     // Zero-byte files carry no chunks; finish immediately.
     if (incoming.chunkCount == 0) {
-      _incomingFiles.remove(fileId);
+      _incomingFiles.remove(key);
       incoming.idleTimer?.cancel();
       try {
         incoming.raf?.closeSync();
@@ -410,8 +416,8 @@ extension SyncFileTransferMethods on SyncManager {
 
   void _handleFileChunkFrame(SyncEnvelope env, {required String from}) {
     // Chunks carry msgId = fileId (see the send loop above).
-    final incoming = _incomingFiles[env.msgId];
-    if (incoming == null || incoming.peerId != from) return;
+    final incoming = _incomingFiles[(from, env.msgId)];
+    if (incoming == null) return;
     final flow = _sessions[from]?.fileReceiveFlow;
     flow?.enqueue();
     // Decrypt may hop through the native crypto channel; chain each chunk so
@@ -428,15 +434,46 @@ extension SyncFileTransferMethods on SyncManager {
     SyncEnvelope env,
     _IncomingFileTransfer incoming,
   ) async {
+    final key = (incoming.peerId, incoming.fileId);
     // A restart (duplicate meta) or discard superseded this state.
-    if (_incomingFiles[incoming.fileId] != incoming) return;
+    if (_incomingFiles[key] != incoming) return;
     final payload = env.payload;
     if (payload == null) return;
     final plain = await _crypto.decryptToBytes(payload);
-    if (plain == null || plain.length < 4) return;
+    if (plain == null || plain.length < 4) {
+      _discardIncomingFile(key);
+      _sendFileAck(
+        incoming.peerId,
+        fileId: incoming.fileId,
+        ok: false,
+        error: 'invalidChunk',
+      );
+      _emitIncomingFailed(incoming);
+      return;
+    }
     final index = ByteData.sublistView(plain).getUint32(0, Endian.big);
-    if (index >= incoming.chunkCount) return;
     final data = plain.sublist(4);
+    final expectedIndex = incoming.received.length;
+    final expectedLength = index == incoming.chunkCount - 1
+        ? incoming.fileSize - index * incoming.chunkSize
+        : incoming.chunkSize;
+    if (index != expectedIndex ||
+        index >= incoming.chunkCount ||
+        data.length != expectedLength) {
+      appLog(
+        'file.chunk invalid for ${incoming.fileName}: idx=$index expected=$expectedIndex len=${data.length} expectedLen=$expectedLength',
+        level: 'warning',
+      );
+      _discardIncomingFile(key);
+      _sendFileAck(
+        incoming.peerId,
+        fileId: incoming.fileId,
+        ok: false,
+        error: 'invalidChunk',
+      );
+      _emitIncomingFailed(incoming);
+      return;
+    }
     try {
       final raf = incoming.raf;
       if (raf == null) return;
@@ -446,7 +483,7 @@ extension SyncFileTransferMethods on SyncManager {
       raf.writeFromSync(data);
     } catch (e) {
       appLog('file.chunk write failed: $e', level: 'error');
-      _discardIncomingFile(incoming.fileId);
+      _discardIncomingFile(key);
       _sendFileAck(
         incoming.peerId,
         fileId: incoming.fileId,
@@ -457,7 +494,7 @@ extension SyncFileTransferMethods on SyncManager {
       return;
     }
     incoming.received.add(index);
-    _armIncomingIdleTimer(incoming.fileId);
+    _armIncomingIdleTimer(key);
     final received = incoming.received.length;
     _fileProgressController.add(
       FileProgress(
@@ -473,7 +510,7 @@ extension SyncFileTransferMethods on SyncManager {
       ),
     );
     if (received >= incoming.chunkCount) {
-      _incomingFiles.remove(incoming.fileId);
+      _incomingFiles.remove(key);
       incoming.idleTimer?.cancel();
       try {
         incoming.raf?.closeSync();
@@ -498,7 +535,7 @@ extension SyncFileTransferMethods on SyncManager {
     final ok = ack['ok'] as bool? ?? false;
     final error = ack['error'] as String?;
     if (fileId.isEmpty) return;
-    final waiter = _fileAckWaiters.remove(fileId);
+    final waiter = _fileAckWaiters.remove((from, fileId));
     if (waiter != null && !waiter.isCompleted) {
       waiter.complete(ok);
     }
@@ -511,24 +548,26 @@ extension SyncFileTransferMethods on SyncManager {
   }
 
   Future<void> _completeIncomingFile(_IncomingFileTransfer incoming) async {
+    final key = (incoming.peerId, incoming.fileId);
     // Callers that already removed the state (chunk-complete / zero-byte)
     // pass through; only a superseding restart (different live state) aborts.
-    final live = _incomingFiles.remove(incoming.fileId);
+    final live = _incomingFiles[key];
     if (live != null && live != incoming) return;
+    if (identical(live, incoming)) _incomingFiles.remove(key);
     incoming.idleTimer?.cancel();
     try {
       incoming.raf?.closeSync();
       incoming.raf = null;
     } catch (_) {}
     try {
-      final actual = await _hashFile(incoming.partFile);
-      if (actual != incoming.sha256Hex) {
+      final actual = (await _hashFile(incoming.partFile)).toLowerCase();
+      if (actual != incoming.sha256Hex.toLowerCase()) {
         appLog(
           'file transfer hash mismatch for ${incoming.fileName}: '
-          'expected ${incoming.sha256Hex.substring(0, 8)} got ${actual.substring(0, 8)}',
+          'expected ${incoming.sha256Hex.substring(0, 8)} got ${actual.substring(0, actual.length.clamp(0, 8))}',
           level: 'warning',
         );
-        _discardIncomingFile(incoming.fileId, removeState: false);
+        unawaited(_deleteQuietly(incoming.partFile));
         _sendFileAck(
           incoming.peerId,
           fileId: incoming.fileId,
@@ -576,7 +615,7 @@ extension SyncFileTransferMethods on SyncManager {
       );
     } catch (e) {
       appLog('file complete failed: $e', level: 'error');
-      _discardIncomingFile(incoming.fileId, removeState: false);
+      unawaited(_deleteQuietly(incoming.partFile));
       _sendFileAck(
         incoming.peerId,
         fileId: incoming.fileId,
@@ -602,12 +641,12 @@ extension SyncFileTransferMethods on SyncManager {
   }
 
   void _sendFileAck(
-    String peerId, {
+    String targetPeerId, {
     required String fileId,
     required bool ok,
     String? error,
   }) {
-    final session = _sessions[peerId];
+    final session = _sessions[targetPeerId];
     if (session == null) return;
     final payload = _encrypt(
       jsonEncode({
@@ -625,19 +664,18 @@ extension SyncFileTransferMethods on SyncManager {
       ),
     );
     if (data == null) return;
-    try {
-      session.socket.add(data);
-    } catch (e) {
-      appLog('file.ack send failed: $e', level: 'warning');
-    }
+    session.writer.enqueue(
+      data,
+      onError: (e) => appLog('file.ack send failed: $e', level: 'warning'),
+    );
   }
 
-  void _armIncomingIdleTimer(String fileId) {
-    final incoming = _incomingFiles[fileId];
+  void _armIncomingIdleTimer((String, String) key) {
+    final incoming = _incomingFiles[key];
     if (incoming == null) return;
     incoming.idleTimer?.cancel();
     incoming.idleTimer = Timer(SyncManager._fileIncomingIdleTimeout, () {
-      final entry = _incomingFiles.remove(fileId);
+      final entry = _incomingFiles.remove(key);
       if (entry == null) return;
       appLog(
         'Incoming file ${entry.fileName} timed out; discarded',
@@ -649,16 +687,22 @@ extension SyncFileTransferMethods on SyncManager {
         entry.raf = null;
       } catch (_) {}
       unawaited(_deleteQuietly(entry.partFile));
+      _sendFileAck(
+        entry.peerId,
+        fileId: entry.fileId,
+        ok: false,
+        error: 'timeout',
+      );
       _emitIncomingFailed(entry);
     });
   }
 
   /// Drop an incoming transfer (state + part file). Session close and
   /// duplicate meta both funnel through here.
-  void _discardIncomingFile(String fileId, {bool removeState = true}) {
+  void _discardIncomingFile((String, String) key, {bool removeState = true}) {
     final incoming = removeState
-        ? _incomingFiles.remove(fileId)
-        : _incomingFiles[fileId];
+        ? _incomingFiles.remove(key)
+        : _incomingFiles[key];
     if (incoming == null) return;
     incoming.idleTimer?.cancel();
     try {
@@ -669,25 +713,39 @@ extension SyncFileTransferMethods on SyncManager {
   }
 
   void _discardIncomingFilesFrom(String peerId) {
-    final ids = _incomingFiles.values
-        .where((f) => f.peerId == peerId)
-        .map((f) => f.fileId)
-        .toList();
-    for (final id in ids) {
-      _discardIncomingFile(id);
+    final keys = _incomingFiles.keys.where((k) => k.$1 == peerId).toList();
+    for (final key in keys) {
+      _discardIncomingFile(key);
     }
   }
 
-  String _sanitizeFileName(String name) {
-    var cleaned = name
-        .replaceAll('/', '_')
-        .replaceAll('\\', '_')
-        .replaceAll('\u0000', '');
-    // Keep the receive dir browsable: no hidden/dot-prefixed results.
-    while (cleaned.startsWith('.')) {
-      cleaned = cleaned.substring(1);
+  void _failFileAckWaitersFor(String peerId) {
+    final keys = _fileAckWaiters.keys.where((k) => k.$1 == peerId).toList();
+    for (final key in keys) {
+      final waiter = _fileAckWaiters.remove(key);
+      if (waiter != null && !waiter.isCompleted) {
+        waiter.complete(false);
+      }
     }
-    return cleaned.isEmpty ? 'file' : cleaned;
+  }
+
+  Future<void> _sweepOrphanedPartFiles() async {
+    final dir = _syncReceiveDirectory();
+    if (dir == null) return;
+    final activePaths = _incomingFiles.values
+        .map((f) => f.partFile.path)
+        .toSet();
+    try {
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = entity.uri.pathSegments.last;
+        if (!name.startsWith('.incoming-') || !name.endsWith('.part')) continue;
+        if (activePaths.contains(entity.path)) continue;
+        await _deleteQuietly(entity);
+      }
+    } catch (_) {
+      // Best-effort cleanup on startup.
+    }
   }
 
   Future<void> _deleteQuietly(File file) async {
@@ -711,4 +769,46 @@ extension SyncFileTransferMethods on SyncManager {
       n++;
     }
   }
+}
+
+final _windowsReservedNames = RegExp(
+  r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$',
+  caseSensitive: false,
+);
+
+/// Sanitizes an untrusted remote filename for Android, iOS, macOS, and Windows.
+String syncSanitizeFileName(String name) {
+  var cleaned = name
+      .replaceAll(RegExp(r'[\x00-\x1F\x7F]'), '')
+      .replaceAll(RegExp(r'[/\\:*?"<>|]'), '_')
+      .trim();
+  // Keep the receive dir browsable: no hidden/dot-prefixed results.
+  while (cleaned.startsWith('.')) {
+    cleaned = cleaned.substring(1);
+  }
+  // Windows forbids trailing dots and spaces.
+  cleaned = cleaned.replaceAll(RegExp(r'[. ]+$'), '');
+  if (cleaned.isEmpty) return 'file';
+
+  final dot = cleaned.lastIndexOf('.');
+  var stem = dot > 0 ? cleaned.substring(0, dot) : cleaned;
+  final ext = dot > 0 ? cleaned.substring(dot) : '';
+  if (_windowsReservedNames.hasMatch(stem)) {
+    stem = '_$stem';
+  }
+  const maxLen = 200;
+  var result = '$stem$ext';
+  if (result.length > maxLen) {
+    final safeExt = ext.length <= 20 ? ext : '';
+    final maxStem = maxLen - safeExt.length;
+    var cut = maxStem.clamp(1, stem.length);
+    if (cut > 0 &&
+        cut < stem.length &&
+        stem.codeUnitAt(cut - 1) >= 0xD800 &&
+        stem.codeUnitAt(cut - 1) <= 0xDBFF) {
+      cut--;
+    }
+    result = '${stem.substring(0, cut)}$safeExt';
+  }
+  return result.isEmpty ? 'file' : result;
 }

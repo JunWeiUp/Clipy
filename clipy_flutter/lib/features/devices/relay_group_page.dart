@@ -9,11 +9,11 @@ import '../../sync/relay_identity.dart';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/services.dart';
 import 'package:common_relay/common_relay.dart' as cr;
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import '../../app_localizations.dart';
+import '../../clipboard_manager.dart';
 import '../../sync/relay_groups.dart';
 import '../../sync_manager.dart';
 
@@ -43,6 +43,7 @@ class _RelayGroupPageState extends State<RelayGroupPage>
   bool _automaticJoin = true, _pendingAutomatic = false;
   bool _accessMissing = false;
   bool _busy = false, _grantManager = false, _pending = false;
+  String? _pendingVerificationCode;
   bool get zh => AppLanguageController.instance.language == AppLanguage.zh;
   String t(String cn, String en) => zh ? cn : en;
   bool get manager => (_state?['members'] as List? ?? []).any(
@@ -90,12 +91,14 @@ class _RelayGroupPageState extends State<RelayGroupPage>
           if ((_invitation!['expires'] as int) <=
               DateTime.now().millisecondsSinceEpoch ~/ 1000) {
             _watchStopped = true;
-            setState(
-              () => _message = t(
-                '邀请已过期，请重新添加设备。',
-                'Invitation expired. Add the device again.',
-              ),
-            );
+            if (mounted) {
+              setState(
+                () => _message = t(
+                  '邀请已过期，请重新添加设备。',
+                  'Invitation expired. Add the device again.',
+                ),
+              );
+            }
             return;
           }
           await _check();
@@ -212,9 +215,14 @@ class _RelayGroupPageState extends State<RelayGroupPage>
       }
     });
     final pending = await ClipyRelayGroups.pending();
+    if (!mounted) return;
     _pendingAutomatic =
         pending?.config['enrollment_invitation']?['mode'] == 'auto';
     _creationPending = pending?.config['creation_draft'] == true;
+    final pendingReq = pending?.config['pending_join']?['request'];
+    _pendingVerificationCode = pendingReq is Map<String, dynamic>
+        ? ClipyRelayGroups.verificationCode(pendingReq)
+        : null;
     if (_creationPending) {
       _creating = true;
       final entry =
@@ -234,6 +242,7 @@ class _RelayGroupPageState extends State<RelayGroupPage>
       _name.text = pending.config['enrollment_name'] as String? ?? _name.text;
     }
     final outgoing = await ClipyRelayIdentity.groupInvitation();
+    if (!mounted) return;
     if (outgoing.isNotEmpty) {
       final inv = jsonDecode(outgoing) as Map<String, dynamic>;
       if ((inv['expires'] as int) >
@@ -286,6 +295,7 @@ class _RelayGroupPageState extends State<RelayGroupPage>
     if (mounted) {
       setState(() {
         _pending = false;
+        _pendingVerificationCode = null;
         _message = t('已加入，公网中继已启用。', 'Joined. Internet relay enabled.');
       });
     }
@@ -349,9 +359,13 @@ class _RelayGroupPageState extends State<RelayGroupPage>
     } finally {
       await ClipyRelayGroups.savePending(g);
     }
+    final pendingReq = g.config['pending_join']?['request'];
     if (mounted) {
       setState(() {
         _pending = true;
+        _pendingVerificationCode = pendingReq is Map<String, dynamic>
+            ? ClipyRelayGroups.verificationCode(pendingReq)
+            : null;
         _message = t(
           '请在邀请设备上核对配对码并批准。',
           'Verify the pairing code and approve on the inviting device.',
@@ -464,8 +478,10 @@ class _RelayGroupPageState extends State<RelayGroupPage>
   }
 
   Future<void> _remove(Map m) async {
-    await ClipyRelayGroups.requireAccess();
-    if (!mounted) return;
+    if (_accessMissing) {
+      await _work(() async => ClipyRelayGroups.requireAccess());
+      return;
+    }
     final yes = await showDialog<bool>(
       context: context,
       builder: (c) => AlertDialog(
@@ -490,6 +506,7 @@ class _RelayGroupPageState extends State<RelayGroupPage>
     );
     if (yes == true && mounted) {
       await _work(() async {
+        await ClipyRelayGroups.requireAccess();
         final g = await ClipyRelayGroups.load();
         await g.remove(m['device'] as String);
         await ClipyRelayGroups.persist(g);
@@ -499,14 +516,17 @@ class _RelayGroupPageState extends State<RelayGroupPage>
   }
 
   Future<void> _rename(Map member) async {
-    await ClipyRelayGroups.requireAccess();
-    if (!mounted) return;
+    if (_accessMissing) {
+      await _work(() async => ClipyRelayGroups.requireAccess());
+      return;
+    }
     final value = await showDialog<String>(
       context: context,
       builder: (_) => _DeviceNameDialog(name: member['name'] as String, zh: zh),
     );
     if (value == null || !mounted) return;
     await _work(() async {
+      await ClipyRelayGroups.requireAccess();
       final g = await ClipyRelayGroups.load();
       await g.rename(member['device'] as String, value);
       await ClipyRelayGroups.persist(g);
@@ -766,21 +786,13 @@ class _RelayGroupPageState extends State<RelayGroupPage>
           : 'Compare this code on the inviting device and approve. Joining will complete automatically.',
     ),
     [
-      if (!_pendingAutomatic)
-        FutureBuilder<cr.RelayGroups?>(
-          future: ClipyRelayGroups.pending(),
-          builder: (context, snapshot) {
-            final e = snapshot.data?.config['pending_join']?['request'];
-            return e is Map<String, dynamic>
-                ? SelectableText(
-                    ClipyRelayGroups.verificationCode(e),
-                    style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                      fontFamily: 'monospace',
-                      letterSpacing: 3,
-                    ),
-                  )
-                : const SizedBox.shrink();
-          },
+      if (!_pendingAutomatic && _pendingVerificationCode != null)
+        SelectableText(
+          _pendingVerificationCode!,
+          style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+            fontFamily: 'monospace',
+            letterSpacing: 3,
+          ),
         ),
       const SizedBox(height: 24),
       _actions([
@@ -794,7 +806,12 @@ class _RelayGroupPageState extends State<RelayGroupPage>
               ? null
               : () => _work(() async {
                   await ClipyRelayGroups.clearPending();
-                  if (mounted) setState(() => _pending = false);
+                  if (mounted) {
+                    setState(() {
+                      _pending = false;
+                      _pendingVerificationCode = null;
+                    });
+                  }
                 }),
           child: Text(t('放弃本次申请', 'Discard request')),
         ),
@@ -833,10 +850,8 @@ class _RelayGroupPageState extends State<RelayGroupPage>
         OutlinedButton(
           onPressed: _busy
               ? null
-              : () => Clipboard.setData(
-                  ClipboardData(
-                    text: ClipyRelayGroups.encodeInvitation(_invitation!),
-                  ),
+              : () => ClipboardManager.instance.copySensitiveText(
+                  ClipyRelayGroups.encodeInvitation(_invitation!),
                 ),
           child: Text(t('复制邀请链接', 'Copy invitation link')),
         ),
