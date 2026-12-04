@@ -71,7 +71,7 @@ jobs:
                     windows=true ;;
                   clipy_flutter/ios/*)
                     ios=true ;;
-                  clipy_macos/*|third_party/libwebp/*|packages/relay-swift/*|scripts/common_relay_swift.sh|build_macos_app.sh|scripts/lib/build_webp.sh|scripts/test_macos_core.sh|scripts/test_native_screenshot.sh|scripts/check_screenshot_provenance.sh|docs/MACOS_INSTALL.md)
+                  clipy_macos/*|packages/relay-swift/*|scripts/common_relay_swift.sh|build_macos_app.sh|scripts/test_macos_core.sh|docs/MACOS_INSTALL.md)
                     macos=true ;;
                   docs/*|README*|clipy_flutter/README*|res/*|.github/PULL_REQUEST_TEMPLATE.md)
                     ;; # Repository checks still run for documentation-only changes.
@@ -164,6 +164,11 @@ jobs:
         run: |
           flutter pub get --enforce-lockfile
           flutter build windows --release --no-pub -t lib/main_windows.dart
+      - name: Compile Windows native screenshot regression target
+        shell: pwsh
+        working-directory: clipy_flutter
+        run: |
+          cmake --build build/windows/x64 --config Release --target ClipyScreenshotRegression
       - name: Package and smoke-test extracted Windows ZIP
         shell: pwsh
         run: |
@@ -234,3 +239,9 @@ jobs:
           xcrun simctl bootstatus "$SIMULATOR" -b
           xcrun simctl install "$SIMULATOR" "$RUNNER_TEMP/clipy-ios-simulator/Build/Products/Debug-iphonesimulator/Runner.app"
           xcrun simctl launch "$SIMULATOR" com.clipyclone.clipy.ios
+      - name: Run iOS Share Extension wire transfer regression
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ios-share-venv"
+          "$RUNNER_TEMP/ios-share-venv/bin/pip" install --quiet cryptography
+          "$RUNNER_TEMP/ios-share-venv/bin/python" scripts/test_ios_share_transfer.py

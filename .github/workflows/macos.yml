@@ -40,6 +40,8 @@ jobs:
           echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
           echo "version=$APP_VERSION" >> "$GITHUB_OUTPUT"
           echo "build=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+      - name: Verify SwiftPM package build
+        run: swift build --package-path clipy_macos
       - run: bash scripts/test_macos_core.sh
       - name: Build with ad-hoc signing
         run: bash scripts/check.sh macos

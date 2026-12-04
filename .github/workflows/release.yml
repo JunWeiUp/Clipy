@@ -65,7 +65,7 @@ jobs:
 
   mac_android:
     name: Build macOS and Android release files
-    needs: [metadata]
+    needs: [checks, metadata]
     runs-on: macos-26
     timeout-minutes: 45
     env:
@@ -136,7 +136,7 @@ jobs:
 
   windows:
     name: Build Windows x64 release file
-    needs: [metadata]
+    needs: [checks, metadata]
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -200,7 +200,7 @@ jobs:
       contents: write
     steps:
       # 先检出发布说明，再下载产物（checkout 会清空工作目录）
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: .github/release-notes

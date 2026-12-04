@@ -53,7 +53,7 @@ DEBUG_FLAGS=()
 if [ "${GENERATE_DSYM}" = 1 ]; then DEBUG_FLAGS+=(-g); fi
 printf 'Building %s %s (%s) for %s...\n' "${APP_NAME}" "${APP_VERSION}" "${BUILD_NUMBER}" "${MACOS_ARCH}"
 swiftc "${COMMON_RELAY_COMPILE_FLAGS[@]}" "${SWIFT_SOURCES[@]}" ${DEBUG_FLAGS[@]+"${DEBUG_FLAGS[@]}"} \
-  -whole-module-optimization -swift-version 5 -target "${MACOS_ARCH}-apple-macos13.0" -D OFFLINE \
+  -Osize -whole-module-optimization -swift-version 5 -target "${MACOS_ARCH}-apple-macos13.0" -D OFFLINE \
   -emit-object -emit-module -module-name "${APP_NAME}" \
   -emit-module-path "${BUILD_DIR}/${APP_NAME}.swiftmodule" \
   -o "${BUILD_DIR}/${APP_NAME}.o"
@@ -109,14 +109,27 @@ fi
 printf 'Built: %s\n' "${OUTPUT_APP}"
 
 if [ "${INSTALL_APP}" = 1 ]; then
+  if pgrep -x "${APP_NAME}" >/dev/null; then
+    fail "${APP_NAME} started during build; quit it before installing"
+  fi
   INSTALLED_APP="/Applications/${APP_BUNDLE}"
-  # Explicit opt-in installation retains a recoverable copy of the old app.
+  BACKUP_DIR=""
+  # Explicit opt-in installation retains a recoverable copy of the old app and
+  # automatically restores it if ditto fails partway through.
   if [ -e "${INSTALLED_APP}" ]; then
     BACKUP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/clipy-install-backup.XXXXXX")"
     mv "${INSTALLED_APP}" "${BACKUP_DIR}/${APP_BUNDLE}"
     printf 'Previous installation saved at: %s\n' "${BACKUP_DIR}/${APP_BUNDLE}"
   fi
-  ditto "${OUTPUT_APP}" "${INSTALLED_APP}"
+  if ! ditto "${OUTPUT_APP}" "${INSTALLED_APP}"; then
+    rm -rf "${INSTALLED_APP}"
+    if [ -n "${BACKUP_DIR}" ] && [ -e "${BACKUP_DIR}/${APP_BUNDLE}" ]; then
+      mv "${BACKUP_DIR}/${APP_BUNDLE}" "${INSTALLED_APP}"
+      rm -rf "${BACKUP_DIR}"
+      printf 'Install failed; restored previous %s\n' "${INSTALLED_APP}" >&2
+    fi
+    fail "Failed to install ${INSTALLED_APP}"
+  fi
   printf 'Installed: %s\n' "${INSTALLED_APP}"
   if [ "${LAUNCH_APP}" = 1 ]; then open "${INSTALLED_APP}"; fi
 fi
