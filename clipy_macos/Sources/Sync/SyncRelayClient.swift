@@ -1,6 +1,6 @@
 import Foundation
 import Darwin
-import CommonRelay
+@preconcurrency import CommonRelay
 
 final class SyncRelayClient: @unchecked Sendable {
     struct Peer: Decodable, Equatable { let id: String; let name: String; let addresses: [String]; let port: UInt16 }
@@ -150,8 +150,8 @@ final class SyncRelayClient: @unchecked Sendable {
             do {
                 guard let self else { return }
                 let events = try await connection.connect(url: self.url, token: access.token, password: self.accessPassword)
-                self.queue.async {
-                    guard current == self.generation, !self.stopped else { return }
+                self.queue.async { [weak self] in
+                    guard let self, current == self.generation, !self.stopped else { return }
                     SyncRelayConnectionState.shared.update(.connected, owner: self.statusOwner)
                     appLog("Relay: connected (reconnects=\(self.reconnects), backoff was \(Int(self.backoff))s)")
                     self.connectedAt = Date(); self.backoff = 1; self.refresh(connection, current)
@@ -159,7 +159,16 @@ final class SyncRelayClient: @unchecked Sendable {
                     timer.schedule(deadline: .now() + 30, repeating: 30)
                     timer.setEventHandler { [weak self] in self?.refresh(connection, current) }; self.timer = timer; timer.resume()
                 }
-                for try await event in events { self.queue.async { guard current == self.generation, !self.stopped else { return }; self.handle(event, connection, current) } }
+                for try await event in events {
+                    self.queue.async { [weak self] in
+                        guard let self, current == self.generation, !self.stopped else { return }
+                        self.handle(event, connection, current)
+                    }
+                }
+                self.queue.async { [weak self] in
+                    guard let self, current == self.generation, !self.stopped else { return }
+                    self.lost(current, reason: "stream ended")
+                }
             } catch { self?.queue.async { guard let self, !self.stopped, current == self.generation else { return }; let isAuth = SyncRelayGroups.isAuthenticationFailure(error); self.report(error); self.lost(current, reason: "connection: \(error)", authFailed: isAuth) } }
         }
     }
@@ -179,8 +188,8 @@ final class SyncRelayClient: @unchecked Sendable {
             do {
                 guard let self else { return }
                 let events = try await pipe.connect()
-                self.queue.async {
-                    guard current == self.generation, !self.stopped else { return }
+                self.queue.async { [weak self] in
+                    guard let self, current == self.generation, !self.stopped else { return }
                     SyncRelayConnectionState.shared.update(.connected, owner: self.statusOwner)
                     appLog("Relay v2: connected (reconnects=\(self.reconnects), backoff was \(Int(self.backoff))s)")
                     self.connectedAt = Date(); self.backoff = 1; self.refreshV2(pipe, current)
@@ -189,10 +198,14 @@ final class SyncRelayClient: @unchecked Sendable {
                     timer.setEventHandler { [weak self] in self?.refreshV2(pipe, current) }; self.timer = timer; timer.resume()
                 }
                 for try await event in events {
-                    self.queue.async {
-                        guard current == self.generation, !self.stopped else { return }
+                    self.queue.async { [weak self] in
+                        guard let self, current == self.generation, !self.stopped else { return }
                         self.handleV2(event, pipe, current)
                     }
+                }
+                self.queue.async { [weak self] in
+                    guard let self, current == self.generation, !self.stopped else { return }
+                    self.lost(current, reason: "v2 stream ended")
                 }
             } catch {
                 self?.queue.async {
@@ -408,9 +421,11 @@ final class SyncRelayClient: @unchecked Sendable {
                     let stream: RelayV2Stream
                     if let incoming { stream = try await pipe.acceptStream(incoming) } else { stream = try await pipe.openStream(to: peer, topic: "clipy.sync") }
                     guard let self else { await stream.close(); return }
-                    self.queue.async {
+                    let hasIncoming = incoming != nil
+                    self.queue.async { [weak self] in
+                        guard let self else { Task { await stream.close() }; return }
                         self.opening.remove(peer)
-                        guard !self.stopped, current == self.generation, let callback = self.resolveReadyCallback(for: peer, hasIncoming: incoming != nil) else { Task { await stream.close() }; return }
+                        guard !self.stopped, current == self.generation, let callback = self.resolveReadyCallback(for: peer, hasIncoming: hasIncoming) else { Task { await stream.close() }; return }
                         let bridge = RelayByteBridge(stream: stream, queue: self.queue, onReady: callback); self.bridges[peer] = bridge
                         bridge.onClose = { [weak self, weak bridge] in guard self?.bridges[peer] === bridge else { return }; self?.bridges.removeValue(forKey: peer) }
                         bridge.start()
@@ -435,9 +450,11 @@ final class SyncRelayClient: @unchecked Sendable {
                 let stream: RelayStream
                 if let incoming { stream = try await connection.acceptStream(incoming) } else { stream = try await connection.openStream(to: peer) }
                 guard let self else { await stream.close(); return }
-                self.queue.async {
+                let hasIncoming = incoming != nil
+                self.queue.async { [weak self] in
+                    guard let self else { Task { await stream.close() }; return }
                     self.opening.remove(peer)
-                    guard !self.stopped, current == self.generation, let callback = self.resolveReadyCallback(for: peer, hasIncoming: incoming != nil) else { Task { await stream.close() }; return }
+                    guard !self.stopped, current == self.generation, let callback = self.resolveReadyCallback(for: peer, hasIncoming: hasIncoming) else { Task { await stream.close() }; return }
                     let bridge = RelayByteBridge(stream: stream, queue: self.queue, onReady: callback); self.bridges[peer] = bridge
                     bridge.onClose = { [weak self, weak bridge] in guard self?.bridges[peer] === bridge else { return }; self?.bridges.removeValue(forKey: peer) }
                     bridge.start()
@@ -465,7 +482,8 @@ final class SyncRelayClient: @unchecked Sendable {
         }
         connectedAt = nil
         if !authFailed { SyncRelayConnectionState.shared.disconnected(statusOwner) }
-        timer?.cancel(); timer = nil; metadata.removeAll(); lastNotifiedPeers.removeAll(); lastAnnouncedAt.removeAll(); liveOnlinePeers.removeAll(); pending.removeAll(); pendingV2.removeAll(); callbacks.removeAll(); opening.removeAll()
+        timer?.cancel(); timer = nil; runTask?.cancel(); runTask = nil
+        metadata.removeAll(); lastNotifiedPeers.removeAll(); lastAnnouncedAt.removeAll(); liveOnlinePeers.removeAll(); pending.removeAll(); pendingV2.removeAll(); callbacks.removeAll(); opening.removeAll()
         for bridge in Array(bridges.values) { bridge.close() }; bridges.removeAll()
         if let connection = client { Task { await connection.close() } }; client = nil
         if let pipe = v2Pipe { Task { await pipe.close() } }; v2Pipe = nil
@@ -500,8 +518,12 @@ private final class RelayByteBridge: @unchecked Sendable {
     init(stream: any RelayStreamAdapter, queue: DispatchQueue, onReady: @escaping (Int32) -> Void) { self.stream = stream; self.queue = queue; self.onReady = onReady }
     func start() {
         var fds: [Int32] = [-1, -1]; guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { close(); return }; fd = fds[0]
-        var one: Int32 = 1; for fd in fds { setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) }
-        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        var one: Int32 = 1
+        for sock in fds {
+            setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            let flags = fcntl(sock, F_GETFL, 0)
+            if flags >= 0 { _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK) }
+        }
         writer = SyncSocketWriter(fd: fd, queue: queue, byteLimit: 65536, timeout: 30, onFailure: { [weak self] in self?.close() })
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue); source.setEventHandler { [weak self] in self?.read() }; self.source = source; source.resume(); onReady(fds[1]); receive()
     }
@@ -513,7 +535,24 @@ private final class RelayByteBridge: @unchecked Sendable {
         Task { [weak self] in guard let self else { return }; do { try await self.stream.sendChunk(data); self.queue.async { guard !self.closed else { return }; self.suspended = false; self.source?.resume() } } catch { self.queue.async { self.close() } } }
     }
     func receive() {
-        Task { [weak self] in guard let self else { return }; do { let data = try await self.stream.receive(); self.queue.async { guard !self.closed else { return }; guard !data.isEmpty else { self.close(); return }; self.receivedRecords += 1; if self.trace && self.receivedRecords <= 12 { appLog("Relay bridge incoming record \(self.receivedRecords) bytes=\(data.count)") }; self.writer?.enqueue(data) { [weak self] ok in guard let self, !self.closed else { return }; if ok { self.receive() } else { self.close() } } } } catch { self.queue.async { self.close() } } }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let data = try await self.stream.receive()
+                self.queue.async { [weak self] in
+                    guard let self, !self.closed else { return }
+                    guard !data.isEmpty else { self.close(); return }
+                    self.receivedRecords += 1
+                    if self.trace && self.receivedRecords <= 12 { appLog("Relay bridge incoming record \(self.receivedRecords) bytes=\(data.count)") }
+                    self.writer?.enqueue(data) { [weak self] ok in
+                        guard let self, !self.closed else { return }
+                        if ok { self.receive() } else { self.close() }
+                    }
+                }
+            } catch {
+                self.queue.async { [weak self] in self?.close() }
+            }
+        }
     }
     func close() {
         guard !closed else { return }; closed = true; Task { await stream.close() }

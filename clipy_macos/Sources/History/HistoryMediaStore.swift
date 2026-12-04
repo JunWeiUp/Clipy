@@ -90,37 +90,50 @@ final class HistoryMediaStore {
         return decryptIfNeeded(raw)
     }
 
-    func reencryptReferencedFiles(keeping referencedPaths: Set<String>, wasEncrypted: Bool) {
+    func reencryptReferencedFiles(
+        keeping referencedPaths: Set<String>,
+        wasEncrypted: Bool,
+        targetEncrypted: Bool? = nil
+    ) {
+        let shouldEncrypt = targetEncrypted ?? PreferencesManager.shared.isHistoryEncryptionEnabled
         for path in referencedPaths where isManagedPath(path) {
             let url = URL(fileURLWithPath: path)
             guard let raw = try? Data(contentsOf: url) else { continue }
             let plain: Data
-            if wasEncrypted {
+            if SecureStorageCrypto.isTaggedEncrypted(raw) {
                 guard let key = HistoryKeychain.loadKey(),
                       let decrypted = try? SecureStorageCrypto.decrypt(raw, using: key) else { continue }
                 plain = decrypted
+            } else if wasEncrypted {
+                if let key = HistoryKeychain.loadKey(),
+                   let decrypted = try? SecureStorageCrypto.decrypt(raw, using: key) {
+                    plain = decrypted
+                } else {
+                    plain = raw
+                }
             } else {
                 plain = raw
             }
-            writeProtectedData(plain, to: url)
+            writeProtectedData(plain, to: url, encrypted: shouldEncrypt)
         }
     }
 
-    /// Writes `data`, encrypted when the user enabled at-rest encryption.
+    /// Writes `data`, encrypted when `encrypted` (or the user preference) is enabled.
     ///
     /// Never falls back to plaintext on an encryption failure: reads always try
     /// to decrypt, so a silent plaintext write produced a file that could not be
     /// read back — the entry looked present but its content was gone.
     @discardableResult
-    private func writeProtectedData(_ data: Data, to url: URL) -> Bool {
-        if PreferencesManager.shared.isHistoryEncryptionEnabled {
+    private func writeProtectedData(_ data: Data, to url: URL, encrypted: Bool? = nil) -> Bool {
+        let encryptOutput = encrypted ?? PreferencesManager.shared.isHistoryEncryptionEnabled
+        if encryptOutput {
             guard let key = HistoryKeychain.loadOrCreateKey() else {
                 appLog("HistoryMediaStore: no encryption key available, refusing to store \(url.lastPathComponent) as plaintext", level: .error)
                 return false
             }
             do {
-                let encrypted = try SecureStorageCrypto.encrypt(data, using: key)
-                try encrypted.write(to: url, options: .atomic)
+                let ciphertext = try SecureStorageCrypto.encrypt(data, using: key)
+                try ciphertext.write(to: url, options: .atomic)
                 return true
             } catch {
                 appLog("HistoryMediaStore: failed to encrypt \(url.lastPathComponent) — \(error.localizedDescription)", level: .error)
@@ -136,11 +149,17 @@ final class HistoryMediaStore {
         }
     }
 
-    /// Decrypts when encryption is on. Files written before the user enabled it
-    /// are still plaintext, so a failed decrypt returns the raw bytes rather
-    /// than nil — the caller then either parses them or fails, but nothing that
-    /// is actually readable gets thrown away.
+    /// Decrypts tagged encrypted blobs regardless of the current preference flag
+    /// (self-healing across toggle-off crashes or cfprefsd lag) and legacy
+    /// headerless ciphertext when encryption is enabled.
     private func decryptIfNeeded(_ data: Data) -> Data? {
+        if SecureStorageCrypto.isTaggedEncrypted(data) {
+            guard let key = HistoryKeychain.loadKey(),
+                  let decrypted = try? SecureStorageCrypto.decrypt(data, using: key) else {
+                return nil
+            }
+            return decrypted
+        }
         guard PreferencesManager.shared.isHistoryEncryptionEnabled,
               let key = HistoryKeychain.loadKey() else {
             return data

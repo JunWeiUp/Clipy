@@ -607,6 +607,10 @@ private struct HistorySelectionTestHost: View {
     var body: some View { SearchView(viewModel: model).historyListForTesting }
 }
 
+private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 /// Exercise real AppKit mouse dispatch into the draggable SwiftUI rows, using
 /// fictional entries only. Model-only tests cannot catch gesture interception.
 private func runHistoryRowSelectionRegressionTests() {
@@ -621,10 +625,13 @@ private func runHistoryRowSelectionRegressionTests() {
     }
     let ids = model.results.map(\.id)
     model.selectedIDs = [ids[0]]
-    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 500),
-                          styleMask: [.titled], backing: .buffered, defer: false)
+    // Use a non-activating panel + first-mouse hosting view so synthetic clicks
+    // deliver reliably even when a background CI/terminal session cannot steal
+    // global focus on macOS 14+.
+    let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 500),
+                         styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
-    window.contentView = NSHostingView(rootView: HistorySelectionTestHost(model: model))
+    window.contentView = FirstMouseHostingView(rootView: HistorySelectionTestHost(model: model))
     NSApp.activate(ignoringOtherApps: true)
     window.makeKeyAndOrderFront(nil)
     defer { window.close() }
@@ -665,7 +672,9 @@ private func runHistoryRowSelectionRegressionTests() {
                 until: Date().addingTimeInterval(1), inMode: .default, dequeue: true) else {
                 fatalError("History click event was not dispatched")
             }
-            window.sendEvent(queued)
+            // Dispatch through NSApp.sendEvent so NSApp.currentEvent reflects
+            // the synthetic modifierFlags (e.g. .command / .shift) inside SwiftUI gestures.
+            NSApp.sendEvent(queued)
         }
         settle()
     }

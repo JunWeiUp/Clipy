@@ -4,13 +4,26 @@ import Network
 extension SyncManager {
     /// - Parameter scanFullSubnet: only user refresh / explicit scan may dial every /24 host.
     func scheduleDiscovery(immediate: Bool, scanFullSubnet: Bool = false) {
-        pendingDiscoveryWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.runDiscovery(force: immediate, scanFullSubnet: scanFullSubnet)
+        syncQueue.async { [weak self] in
+            guard let self else { return }
+            self.pendingDiscoveryWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.runDiscovery(force: immediate, scanFullSubnet: scanFullSubnet)
+            }
+            self.pendingDiscoveryWork = work
+            let delay = immediate ? 0.05 : Self.discoveryDebounce
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: work)
         }
-        pendingDiscoveryWork = work
-        let delay = immediate ? 0.05 : Self.discoveryDebounce
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Explicit one-shot direct dial when the user adds a manual IP:port (Protocol v3).
+    func dialManualPeer(host: String, port: UInt16) {
+        if ClipyProcessRole.isUIWorker {
+            workerDialManualPeer(host: host, port: port)
+            return
+        }
+        guard PreferencesManager.shared.isSyncEnabled else { return }
+        dial(host: host, port: port, reason: "direct")
     }
 
     func beginSubnetScan(force: Bool) -> Bool {
@@ -46,14 +59,17 @@ extension SyncManager {
             dial(host: entry.host, port: entry.port, reason: "cache", peerId: entry.peerId)
         }
 
-        // Manual IPs: only dial when host maps to an authorized peer (else wait for scan).
+        // Manual IPs: background ticks only dial authorized peers; explicit refresh probes all saved manual peers.
         let manual = PreferencesManager.shared.manualSyncPeers
         for entry in manual {
             let parts = entry.split(separator: ":")
             guard let host = parts.first.map(String.init), !host.isEmpty else { continue }
             let p = parts.count >= 2 ? UInt16(parts[1]) ?? port : port
-            guard let peerId = resolvePeerId(host: host, port: p), auth.contains(peerId) else { continue }
-            dial(host: host, port: p, reason: "manual", peerId: peerId)
+            if let peerId = resolvePeerId(host: host, port: p), auth.contains(peerId) {
+                dial(host: host, port: p, reason: "manual", peerId: peerId)
+            } else if scanFullSubnet {
+                dial(host: host, port: p, reason: "scan")
+            }
         }
 
         guard scanFullSubnet else { return }

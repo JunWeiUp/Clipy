@@ -49,7 +49,6 @@ struct DevicesView: View {
     @State private var refreshing = false
     @State private var refreshNote: String?
     @State private var showAddSheet = false
-    private let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     init(page: DevicesPage = .devices) {
         _page = State(initialValue: page)
@@ -92,7 +91,14 @@ struct DevicesView: View {
             if let target = notification.object as? DevicesPage { page = target }
         }
         .onReceive(NotificationCenter.default.publisher(for: .syncAvailableDevicesDidChange)) { _ in reloadRows() }
-        .onReceive(timer) { _ in if page == .devices { reloadStats() } }
+        .task(id: page) {
+            guard page == .devices, !isSnapshot else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { break }
+                reloadStats()
+            }
+        }
         .sheet(isPresented: $showAddSheet) {
             DevicesManualAddSheet { reloadRows() }
         }
@@ -757,7 +763,7 @@ private struct DevicesInspector: View {
         sendNote = nil
         guard row.isOnline, syncEnabled else { sendError = L10n.t(.sendFailed); return }
         sendError = nil
-        (NSApp.delegate as? AppDelegate)?.menuController?.sendText(to: row.peerId)
+        DeviceSendDialogs.sendText(to: row.peerId)
     }
 
     private func pickFiles() {
@@ -829,16 +835,20 @@ private struct DevicesInspector: View {
         }
     }
 
+    private static let clockFormatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm"; return f
+    }()
+    private static let dateTimeFormatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "M/d HH:mm"; return f
+    }()
+
     static func time(_ date: Date?) -> String {
         guard let date else { return "—" }
         let calendar = Calendar.current
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        let clock = formatter.string(from: date)
+        let clock = clockFormatter.string(from: date)
         if calendar.isDateInToday(date) { return clock }
         if calendar.isDateInYesterday(date) { return DevicesText.t("昨天 \(clock)", "Yesterday \(clock)") }
-        formatter.dateFormat = "M/d HH:mm"
-        return formatter.string(from: date)
+        return dateTimeFormatter.string(from: date)
     }
 }
 
@@ -905,8 +915,8 @@ struct DevicesManualAddSheet: View {
         let entry = "\(trimmed):\(portValue)"
         if !PreferencesManager.shared.manualSyncPeers.contains(entry) {
             PreferencesManager.shared.addManualPeer(entry)
-            SyncManager.shared.triggerCrossBandDiscovery()
         }
+        SyncManager.shared.dialManualPeer(host: trimmed, port: UInt16(portValue))
         onAdded()
         dismiss()
     }

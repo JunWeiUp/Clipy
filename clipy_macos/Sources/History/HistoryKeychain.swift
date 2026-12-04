@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 
@@ -25,8 +26,10 @@ enum HistoryKeychain {
     }
 
     static func loadOrCreateKey() -> SymmetricKey? {
-        if let key = loadKey() {
-            return key
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let existing = loadKeyLocked() {
+            return existing
         }
 
         var keyData = Data(count: 32)
@@ -36,33 +39,34 @@ enum HistoryKeychain {
         guard status == errSecSuccess, saveKeyData(keyData) else {
             return nil
         }
-        return cache(SymmetricKey(data: keyData))
+        let key = SymmetricKey(data: keyData)
+        cachedKey = key
+        return key
     }
 
     static func loadKey() -> SymmetricKey? {
         cacheLock.lock()
-        let cached = cachedKey
-        cacheLock.unlock()
-        if let cached { return cached }
+        defer { cacheLock.unlock() }
+        return loadKeyLocked()
+    }
+
+    private static func loadKeyLocked() -> SymmetricKey? {
+        if let cached = cachedKey { return cached }
 
         if let data = loadKeyDataFromFile() {
-            return cache(SymmetricKey(data: data))
+            let key = SymmetricKey(data: data)
+            cachedKey = key
+            return key
         }
         if let data = loadKeyDataFromKeychain() {
             if saveKeyData(data) {
                 deleteKeyFromKeychain()
             }
-            return cache(SymmetricKey(data: data))
+            let key = SymmetricKey(data: data)
+            cachedKey = key
+            return key
         }
         return nil
-    }
-
-    @discardableResult
-    private static func cache(_ key: SymmetricKey) -> SymmetricKey {
-        cacheLock.lock()
-        cachedKey = key
-        cacheLock.unlock()
-        return key
     }
 
     private static func loadKeyDataFromFile() -> Data? {
@@ -75,20 +79,40 @@ enum HistoryKeychain {
         return data
     }
 
+    /// Writes the 32-byte key atomically with `0600` mode from creation (no 0644 umask window).
     private static func saveKeyData(_ data: Data) -> Bool {
         let url = keyFileURL
         let directory = url.deletingLastPathComponent()
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: url, options: .atomic)
-            try FileManager.default.setAttributes(
-                [.posixPermissions: NSNumber(value: Int16(0o600))],
-                ofItemAtPath: url.path
-            )
-            return true
         } catch {
             return false
         }
+        let tempURL = directory.appendingPathComponent(".history-key-\(UUID().uuidString).tmp")
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else { return false }
+        let wroteAll = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var offset = 0
+            while offset < data.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
+                if n > 0 { offset += n }
+                else if n == -1 && errno == EINTR { continue }
+                else { return false }
+            }
+            return true
+        }
+        let synced = wroteAll && (fsync(fd) == 0)
+        _ = close(fd)
+        guard synced else {
+            unlink(tempURL.path)
+            return false
+        }
+        guard rename(tempURL.path, url.path) == 0 else {
+            unlink(tempURL.path)
+            return false
+        }
+        return true
     }
 
     private static func loadKeyDataFromKeychain() -> Data? {

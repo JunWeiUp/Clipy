@@ -8,6 +8,11 @@ enum SearchGlobalHotKeyManager {
     private static let hotKeyID: UInt32 = 0x5345_4152 // 'SEAR'
 
     static func register() {
+        if ClipyProcessRole.isUIWorker {
+            UserDefaults.standard.synchronize()
+            _ = UIWorkerClient.shared.requestSync(.reloadGlobalHotKeys)
+            return
+        }
         guard PreferencesManager.shared.isSearchGlobalShortcutEnabled,
               let combo = PreferencesManager.shared.searchHistoryShortcut else {
             HotKeyManager.shared.unregister(id: hotKeyID)
@@ -16,7 +21,11 @@ enum SearchGlobalHotKeyManager {
 
         HotKeyManager.shared.register(keyCode: combo.keyCode, modifiers: combo.modifierFlags, id: hotKeyID) {
             DispatchQueue.main.async {
-                MainWindow.shared.show(.history)
+                if ClipyProcessRole.isResidentHost {
+                    UIWorkerHost.shared.showMainWindow(section: MainWindowSection.history.rawValue)
+                } else {
+                    MainWindow.shared.show(.history)
+                }
             }
         }
     }

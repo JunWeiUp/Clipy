@@ -2,7 +2,7 @@ import Cocoa
 import CoreImage
 import IOSurface
 import UniformTypeIdentifiers
-import Vision
+@preconcurrency import Vision
 
 /// Editable annotation data bundled with a confirmed capture.
 struct CaptureAnnotationData {

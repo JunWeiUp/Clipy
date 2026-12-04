@@ -13,15 +13,21 @@ enum HistoryThumbnailCache {
     }
 
     static func thumbnail(for path: String, size: NSSize = NSSize(width: 24, height: 24)) -> NSImage? {
-        let cacheKey = cacheKey(for: path, size: size)
-        ensureThumbnailsDirectory()
-        let diskURL = thumbnailsDirectory.appendingPathComponent("\(cacheKey).png")
-
-        if fileManager.fileExists(atPath: diskURL.path),
-           let data = try? Data(contentsOf: diskURL) {
-            return autoreleasepool {
-                NSImage(data: data)
+        let encryptedAtRest = PreferencesManager.shared.isHistoryEncryptionEnabled
+        let diskURL: URL?
+        if encryptedAtRest {
+            diskURL = nil
+        } else {
+            let cacheKey = cacheKey(for: path, size: size)
+            ensureThumbnailsDirectory()
+            let url = thumbnailsDirectory.appendingPathComponent("\(cacheKey).png")
+            if fileManager.fileExists(atPath: url.path),
+               let data = try? Data(contentsOf: url) {
+                return autoreleasepool {
+                    NSImage(data: data)
+                }
             }
+            diskURL = url
         }
 
         let maxPixel = max(1, Int(max(size.width, size.height)))
@@ -33,7 +39,7 @@ enum HistoryThumbnailCache {
         }) else { return nil }
 
         let thumbnail = NSImage(cgImage: rendered, size: size)
-        if let pngData = pngData(from: rendered) {
+        if let diskURL, let pngData = pngData(from: rendered) {
             try? pngData.write(to: diskURL, options: .atomic)
         }
         return thumbnail

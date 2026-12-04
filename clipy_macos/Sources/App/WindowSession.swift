@@ -13,7 +13,8 @@ final class WindowSession<Content: View> {
     private var reusePolicy: WindowSessionReusePolicy
 
     init(teardownDelay: TimeInterval = WindowSessionReusePolicy.defaultDelay) {
-        reusePolicy = WindowSessionReusePolicy(delay: teardownDelay)
+        let effectiveDelay = ClipyProcessRole.isUIWorker ? min(teardownDelay, 2.0) : teardownDelay
+        reusePolicy = WindowSessionReusePolicy(delay: effectiveDelay)
     }
 
     deinit { teardownWorkItem?.cancel() }

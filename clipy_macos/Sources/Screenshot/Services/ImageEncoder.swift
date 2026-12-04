@@ -233,6 +233,8 @@ enum ImageEncoder {
     ) {
         let pasteboard = NSPasteboard.general
         let generation = beginClipboardCopy()
+        let trackWorker = ClipyProcessRole.isUIWorker
+        if trackWorker { UIWorkerClient.shared.beginAsyncWork() }
 
         DispatchQueue.global(qos: .userInitiated).async {
             // The GCD thread's autorelease pool would otherwise hold the
@@ -246,6 +248,7 @@ enum ImageEncoder {
                             pasteboard.clearContents()
                             pasteboard.writeObjects([validSourceURL as NSURL])
                         }
+                        if trackWorker { UIWorkerClient.shared.endAsyncWork() }
                         completion?(nil)
                     }
                     return
@@ -256,6 +259,7 @@ enum ImageEncoder {
 
                 DispatchQueue.main.async {
                     guard isCurrentClipboardCopy(generation) else {
+                        if trackWorker { UIWorkerClient.shared.endAsyncWork() }
                         completion?(nil)
                         return
                     }
@@ -265,6 +269,7 @@ enum ImageEncoder {
                         pngData: pngData,
                         tiffData: tiffData
                     )
+                    if trackWorker { UIWorkerClient.shared.endAsyncWork() }
                     completion?(pngData)
                 }
             }

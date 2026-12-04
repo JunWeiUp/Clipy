@@ -31,6 +31,10 @@ final class NotificationPopupPreference: ObservableObject {
         guard enabled != value else { return }
         enabled = value
         NotificationPopupPolicy.setEnabled(value)
+        if ClipyProcessRole.isUIWorker {
+            UserDefaults.standard.synchronize()
+            UIWorkerClient.shared.sendOneWay(.preferencesChanged(topics: ["notificationPrefs"]))
+        }
     }
 }
 
@@ -77,14 +81,33 @@ class NotificationManager: NSObject {
         #if CLIPY_CORE_TESTS
         if ProcessInfo.processInfo.environment["CLIPY_WINDOW_SNAPSHOT_DIR"] == nil { setupNotificationCenter() }
         #else
-        setupNotificationCenter()
+        if !ClipyProcessRole.isUIWorker { setupNotificationCenter() }
         #endif
         // Seed the in-memory count once. This is the only COUNT(*) on this
         // table at steady state; every subsequent change adjusts it by ±Δ.
         // Done last so DB schema (created in NotificationRepository.init via
         // `AppDatabase.shared`) is guaranteed ready.
         notificationCount = repository.count()
-        enforceRetentionIfNeeded()
+        if !ClipyProcessRole.isUIWorker {
+            enforceRetentionIfNeeded()
+        }
+    }
+
+    func applyWorkerNotificationCount(_ count: Int) {
+        if notificationCount != count {
+            notificationCount = count
+        } else {
+            notifyNotificationsChanged()
+        }
+    }
+
+    func reloadPreferences() {
+        loadPreferences()
+    }
+
+    func refreshNotificationCategories() {
+        guard !ClipyProcessRole.isUIWorker else { return }
+        setupNotificationCenter()
     }
 
     // MARK: - Models
@@ -194,20 +217,23 @@ class NotificationManager: NSObject {
 
     private func setupNotificationCenter() {
         let center = UNUserNotificationCenter.current()
+        // Direct zh/en literals keep Resident Host startup from allocating the full
+        // 1,600-line Localization dictionary tables just for three banner actions.
+        let zh = PreferencesManager.shared.appLanguage == .zh
 
         let dismissAction = UNNotificationAction(
             identifier: "DISMISS_ON_PHONE",
-            title: L10n.t(.dismissOnPhone),
+            title: zh ? "在手机上关闭" : "Dismiss on Phone",
             options: []
         )
         let clearAllAction = UNNotificationAction(
             identifier: "CLEAR_ALL_ON_PHONE",
-            title: L10n.t(.clearAllOnPhone),
+            title: zh ? "清除手机全部通知" : "Clear All on Phone",
             options: [.destructive]
         )
         let copyAction = UNNotificationAction(
             identifier: "COPY_NOTIFICATION_CONTENT",
-            title: L10n.t(.copyContent),
+            title: zh ? "复制内容" : "Copy Content",
             options: []
         )
 
@@ -389,6 +415,10 @@ class NotificationManager: NSObject {
     // MARK: - Actions
 
     func dismissOnRemote(_ entry: NotificationEntry) {
+        if ClipyProcessRole.isUIWorker {
+            UIWorkerClient.shared.sendOneWay(.notificationDismissOnRemote(entry: entry))
+            return
+        }
         let request = NotificationDismissRequest(
             packageName: entry.packageName,
             groupKey: entry.groupKey,
@@ -401,16 +431,42 @@ class NotificationManager: NSObject {
     }
 
     func clearAllOnRemote() {
+        if ClipyProcessRole.isUIWorker {
+            UIWorkerClient.shared.sendOneWay(.notificationClearAllOnRemote)
+            return
+        }
         SyncManager.shared.broadcastNotificationMessage(type: "notification/clear_all", content: "{}", hash: "")
     }
 
     func removeNotification(_ id: String) {
+        if ClipyProcessRole.isUIWorker {
+            _ = UIWorkerClient.shared.requestSync(.notificationRemove(id: id))
+            notificationCount = repository.count()
+            return
+        }
         let removed = repository.delete(id: id)
         if removed > 0 { notificationCount -= removed }   // didSet broadcasts
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
     }
 
+    func removeNotifications(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        if ClipyProcessRole.isUIWorker {
+            _ = UIWorkerClient.shared.requestSync(.notificationRemoveMany(ids: ids), timeout: 10.0)
+            notificationCount = repository.count()
+            return
+        }
+        let removed = repository.delete(ids: ids)
+        if removed > 0 { notificationCount = max(0, notificationCount - removed) }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+    }
+
     func clearAllLocal() {
+        if ClipyProcessRole.isUIWorker {
+            _ = UIWorkerClient.shared.requestSync(.notificationClearAllLocal)
+            notificationCount = 0
+            return
+        }
         repository.deleteAll()
         notificationCount = 0   // didSet broadcasts
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
@@ -419,6 +475,11 @@ class NotificationManager: NSObject {
     // MARK: - Sync Config
 
     func syncAllowedPackagesToRemote() {
+        if ClipyProcessRole.isUIWorker {
+            UserDefaults.standard.synchronize()
+            UIWorkerClient.shared.sendOneWay(.notificationSyncAllowedPackages)
+            return
+        }
         let config: [String: Any] = ["allowedPackages": Array(allowedPackages)]
         guard let content = try? JSONSerialization.data(withJSONObject: config),
               let json = String(data: content, encoding: .utf8) else { return }
@@ -458,6 +519,10 @@ class NotificationManager: NSObject {
         UserDefaults.standard.set(Array(bannerApps), forKey: "notificationBannerApps")
         UserDefaults.standard.set(bannerKeywords, forKey: "notificationBannerKeywords")
         UserDefaults.standard.set(blockedKeywords, forKey: "notificationBlockedKeywords")
+        if ClipyProcessRole.isUIWorker {
+            UserDefaults.standard.synchronize()
+            UIWorkerClient.shared.sendOneWay(.notificationReloadPreferences)
+        }
     }
 
     // MARK: - System Notification Authorization

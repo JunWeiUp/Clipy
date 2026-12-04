@@ -4,6 +4,21 @@ import LocalAuthentication
 
 /// Mac-local credential storage; no phone control secret is required.
 enum ScreenControlSecurity {
+    /// Checks whether a credential item exists without loading secret bytes into heap memory.
+    static func exists(_ account: String) throws -> Bool {
+        var query = baseQuery(account)
+        query[kSecReturnAttributes as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        query[kSecUseAuthenticationContext as String] = context
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return false }
+        guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        return true
+    }
+
     static func read(_ account: String) throws -> Data? {
         var query = baseQuery(account)
         query[kSecReturnData as String] = true

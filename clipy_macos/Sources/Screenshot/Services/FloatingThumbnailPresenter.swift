@@ -17,6 +17,8 @@ final class FloatingThumbnailPresenter {
     /// Active thumbnails, newest last. Bottom-corner thumbnails stack upward.
     private var controllers: [FloatingThumbnailController] = []
     private var ocrWindows: [OCRResultController] = []
+    /// True while any floating thumbnail or thumbnail-owned OCR window is open.
+    var hasActivePresentations: Bool { !controllers.isEmpty || !ocrWindows.isEmpty }
 
     /// Hard cap so memory stays bounded even when auto-dismiss is disabled
     /// (`thumbnailAutoDismiss = 0`). Each thumbnail holds a full-display NSImage

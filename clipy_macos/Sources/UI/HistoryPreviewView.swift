@@ -103,9 +103,7 @@ struct HistoryPreviewView: View {
         case .json, .markdown, .plainText:
             AsyncTextFilePreviewView(url: url, kind: kind)
         case .other:
-            if HistoryPreviewSupport.isLikelyPlainTextFile(at: url) {
-                AsyncTextFilePreviewView(url: url, kind: .plainText)
-            } else {
+            AsyncUnknownFilePreviewView(url: url) {
                 fileCard(entry: entry, url: url)
                     .padding(Self.contentInsets)
             }
@@ -209,15 +207,16 @@ private struct AsyncRTFPreviewView: View {
         .task(id: path) {
             isLoading = true
             attributed = nil
-            let loaded = await Task.detached(priority: .utility) { () -> NSAttributedString? in
-                guard let data = HistoryMediaStore.shared.data(at: path) else { return nil }
-                return try? NSAttributedString(
-                    data: data,
+            let rawData = await Task.detached(priority: .utility) { () -> Data? in
+                HistoryMediaStore.shared.data(at: path)
+            }.value
+            if let rawData {
+                attributed = try? NSAttributedString(
+                    data: rawData,
                     options: [.documentType: NSAttributedString.DocumentType.rtf],
                     documentAttributes: nil
                 )
-            }.value
-            attributed = loaded
+            }
             isLoading = false
         }
     }
@@ -257,7 +256,7 @@ private struct AsyncHTMLHistoryPreviewView: View {
 }
 
 private enum PDFHistoryLoadResult {
-    case document(URL)
+    case documentData(Data)
     case fallback(byteCount: Int)
 }
 
@@ -271,8 +270,8 @@ private struct AsyncPDFHistoryPreviewView: View {
             if isLoading {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if case .document(let url) = result {
-                PDFFilePreviewRepresentable(url: url)
+            } else if case .documentData(let data) = result {
+                PDFDataPreviewRepresentable(key: path, data: data)
             } else if case .fallback(let size) = result {
                 VStack(alignment: .leading, spacing: AppSpacing.xs) {
                     previewTypePlaceholder(icon: "doc.fill", label: L10n.t(.historyTypePDF))
@@ -287,16 +286,45 @@ private struct AsyncPDFHistoryPreviewView: View {
         .task(id: path) {
             isLoading = true
             result = nil
+            // Decrypt via HistoryMediaStore so at-rest encrypted PDFs preview properly.
             let loaded = await Task.detached(priority: .utility) { () -> PDFHistoryLoadResult in
-                let url = URL(fileURLWithPath: path)
-                if PDFDocument(url: url) != nil {
-                    return .document(url)
+                guard let data = HistoryMediaStore.shared.data(at: path) else {
+                    return .fallback(byteCount: 0)
                 }
-                let byteCount = HistoryMediaStore.shared.data(at: path)?.count ?? 0
-                return .fallback(byteCount: byteCount)
+                if PDFDocument(data: data) != nil {
+                    return .documentData(data)
+                }
+                return .fallback(byteCount: data.count)
             }.value
             result = loaded
             isLoading = false
+        }
+    }
+}
+
+private struct AsyncUnknownFilePreviewView<Fallback: View>: View {
+    let url: URL
+    @ViewBuilder let fallback: () -> Fallback
+    @State private var isPlainText: Bool?
+
+    var body: some View {
+        Group {
+            switch isPlainText {
+            case true:
+                AsyncTextFilePreviewView(url: url, kind: .plainText)
+            case false:
+                fallback()
+            case nil:
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task(id: url) {
+            isPlainText = nil
+            let plain = await Task.detached(priority: .utility) {
+                HistoryPreviewSupport.isLikelyPlainTextFile(at: url)
+            }.value
+            isPlainText = plain
         }
     }
 }
@@ -345,10 +373,10 @@ private struct AsyncHistoryImagePreviewView: View {
         }
         .task(id: path) {
             image = nil
-            let loaded = await Task.detached(priority: .utility) {
-                ImageDownsampler.thumbnail(at: path, maxPixelSize: maxPixelSize)
+            let cgImage = await Task.detached(priority: .utility) {
+                ImageDownsampler.cgImage(at: path, maxPixelSize: maxPixelSize)
             }.value
-            image = loaded
+            image = cgImage.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
         }
     }
 
@@ -380,10 +408,10 @@ private struct AsyncLocalImagePreviewView: View {
         }
         .task(id: url) {
             image = nil
-            let loaded = await Task.detached(priority: .utility) {
-                ImageDownsampler.thumbnail(atFileURL: url, maxPixelSize: maxPixelSize)
+            let cgImage = await Task.detached(priority: .utility) {
+                ImageDownsampler.cgImage(atFileURL: url, maxPixelSize: maxPixelSize)
             }.value
-            image = loaded
+            image = cgImage.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
         }
     }
 

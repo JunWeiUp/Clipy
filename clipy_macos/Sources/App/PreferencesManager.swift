@@ -109,6 +109,10 @@ class PreferencesManager {
         set {
             newValue.store(in: defaults)
             newValue.apply()
+            if ClipyProcessRole.isUIWorker {
+                defaults.synchronize()
+                UIWorkerClient.shared.sendOneWay(.preferencesChanged(topics: ["appearance"]))
+            }
         }
     }
 
@@ -120,6 +124,10 @@ class PreferencesManager {
             guard PasswordOptionsStore.load(from: defaults) != normalized else { return }
             PasswordOptionsStore.save(normalized, to: defaults)
             NotificationCenter.default.post(name: .passwordOptionsDidChange, object: normalized)
+            if ClipyProcessRole.isUIWorker {
+                defaults.synchronize()
+                UIWorkerClient.shared.sendOneWay(.preferencesChanged(topics: ["passwordOptions"]))
+            }
         }
     }
 
@@ -130,6 +138,10 @@ class PreferencesManager {
             guard LastSentDeviceStore.load(from: defaults) != newValue else { return }
             LastSentDeviceStore.save(newValue, to: defaults)
             NotificationCenter.default.post(name: .lastSentDeviceDidChange, object: newValue)
+            if ClipyProcessRole.isUIWorker {
+                defaults.synchronize()
+                UIWorkerClient.shared.sendOneWay(.preferencesChanged(topics: ["lastSentDevice"]))
+            }
         }
     }
 
@@ -145,6 +157,10 @@ class PreferencesManager {
             guard appLanguage != newValue else { return }
             defaults.set(newValue.rawValue, forKey: appLanguageKey)
             NotificationCenter.default.post(name: .appLanguageDidChange, object: nil)
+            if ClipyProcessRole.isUIWorker {
+                defaults.synchronize()
+                UIWorkerClient.shared.sendOneWay(.preferencesChanged(topics: ["language"]))
+            }
         }
     }
     
@@ -170,7 +186,13 @@ class PreferencesManager {
 
     var excludedApps: [String] {
         get { defaults.stringArray(forKey: excludedAppsKey) ?? ["com.agilebits.onepassword7", "com.apple.keychainaccess"] }
-        set { defaults.set(newValue, forKey: excludedAppsKey) }
+        set {
+            defaults.set(newValue, forKey: excludedAppsKey)
+            if ClipyProcessRole.isUIWorker {
+                defaults.synchronize()
+                UIWorkerClient.shared.sendOneWay(.preferencesChanged(topics: ["excludedApps"]))
+            }
+        }
     }
 
     var isSyncEnabled: Bool {
@@ -330,7 +352,12 @@ class PreferencesManager {
     private let manualSyncPeersKey = "manualSyncPeers"
     var manualSyncPeers: [String] {
         get { defaults.stringArray(forKey: manualSyncPeersKey) ?? [] }
-        set { defaults.set(newValue, forKey: manualSyncPeersKey) }
+        set {
+            defaults.set(newValue, forKey: manualSyncPeersKey)
+            if ClipyProcessRole.isUIWorker {
+                defaults.synchronize()
+            }
+        }
     }
 
     func addManualPeer(_ peer: String) {
@@ -366,7 +393,13 @@ class PreferencesManager {
 
     var launchAtLogin: Bool {
         get { defaults.bool(forKey: launchAtLoginKey) }
-        set { defaults.set(newValue, forKey: launchAtLoginKey) }
+        set {
+            defaults.set(newValue, forKey: launchAtLoginKey)
+            if ClipyProcessRole.isUIWorker {
+                defaults.synchronize()
+                UIWorkerClient.shared.sendOneWay(.preferencesChanged(topics: ["launchAtLogin"]))
+            }
+        }
     }
 
     var isHistoryEncryptionEnabled: Bool {

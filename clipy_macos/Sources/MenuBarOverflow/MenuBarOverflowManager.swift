@@ -18,6 +18,7 @@ final class MenuBarOverflowManager: ObservableObject {
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var scanCancellation: MenuBarOverflowCancellation?
     private var actionCancellation: MenuBarOverflowCancellation?
+    var hasActiveAction: Bool { actionCancellation != nil }
     private var scanning = false
     private var revision: UInt64 = 0
     private var started = false
@@ -171,7 +172,7 @@ final class MenuBarOverflowManager: ObservableObject {
                 guard let self else { return }
                 self.scanning = false
                 guard !cancellation.isCancelled, self.revision == capturedRevision else {
-                    if self.enabled { self.refresh() }
+                    if self.enabled && self.presentationActive { self.refresh() }
                     return
                 }
                 guard self.unavailableStatus() == nil else { self.refresh(); return }
@@ -193,11 +194,11 @@ final class MenuBarOverflowManager: ObservableObject {
                 // Idle refreshes enumerate metadata only. Do not run ScreenCaptureKit
                 // every 15 seconds while the main menu is closed.
                 guard self.presentationActive, self.wantsOriginalIcons else { return }
-                self.wantsOriginalIcons = false
                 let imageGeneration = self.presentationGeneration
                 self.images.load(found.items, cancellation: cancellation) { [weak self] icons in
                     guard let self, self.presentationActive, self.presentationGeneration == imageGeneration,
                           self.revision == capturedRevision, !cancellation.isCancelled else { return }
+                    self.wantsOriginalIcons = false
                     self.items = self.items.map { item in
                         var item = item
                         if let image = icons[item.id] { item.image = image }

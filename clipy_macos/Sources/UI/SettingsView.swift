@@ -50,6 +50,7 @@ struct SettingsView: View {
     _searchHistoryShortcut = State(initialValue: prefs.searchHistoryShortcut)
     _wordShortcutEnabled = State(initialValue: prefs.isWordShortcutEnabled)
     _wordLookupShortcut = State(initialValue: prefs.wordLookupShortcut)
+    _isReencryptingHistory = State(initialValue: ClipboardManager.shared.isReencryptingHistory)
   }
 
   private var settingsPages: [AppSettingsPage] {
@@ -230,6 +231,10 @@ struct SettingsView: View {
             message: L10n.t(.historyEncryptionFailed)
           )
         }
+      }
+      .onReceive(NotificationCenter.default.publisher(for: .historyEncryptionDidFinish)) { _ in
+        isReencryptingHistory = false
+        historyEncryptionEnabled = PreferencesManager.shared.isHistoryEncryptionEnabled
       }
       if isReencryptingHistory {
         SettingsCaptionRow(L10n.t(.historyEncryptionInProgress))

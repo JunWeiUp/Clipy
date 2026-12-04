@@ -148,17 +148,28 @@ extension SyncManager {
             onFailure?(.readTimeout); Darwin.close(fd); return
         }
         guard env.v == SyncEnvelope.version else { onFailure?(.versionMismatch); Darwin.close(fd); return }
-        guard env.type == SyncType.welcome || env.type == SyncType.hello, env.peerId != peerId, !env.peerId.isEmpty else {
+        guard env.type == SyncType.welcome || env.type == SyncType.hello,
+              env.peerId != peerId, !env.peerId.isEmpty, env.peerId.count <= 128 else {
             onFailure?(env.peerId == peerId ? .selfHandshake : .badType); Darwin.close(fd); return
         }
         guard expectedPeerId == nil || expectedPeerId == env.peerId else { onFailure?(.peerIdentityChanged); Darwin.close(fd); return }
+        let validatedPort: UInt16
+        if let rawPort = env.port {
+            guard let exact = UInt16(exactly: rawPort) else {
+                onFailure?(.badType); Darwin.close(fd); return
+            }
+            validatedPort = exact
+        } else {
+            validatedPort = port
+        }
+        let safeName = String((env.name ?? env.peerId).prefix(128))
         if env.type == SyncType.hello {
             let welcome = SyncEnvelope.make(type: SyncType.welcome, peerId: peerId, name: displayName, port: Int(syncPort))
             if let data = encodeFrame(welcome), !writeAll(fd, data) {
                 appLog("welcome send failed (\(inbound ? "inbound" : "outbound")) to \(env.peerId.prefix(8))", level: .warning)
             }
         }
-        adoptSession(peerId: env.peerId, name: env.name ?? env.peerId, host: host, port: UInt16(env.port ?? Int(port)), fd: fd, generation: generation)
+        adoptSession(peerId: env.peerId, name: safeName, host: host, port: validatedPort, fd: fd, generation: generation)
     }
 
     func adoptSession(peerId: String, name: String, host: String, port: UInt16, fd: Int32, generation: Int) {
@@ -172,7 +183,6 @@ extension SyncManager {
                 appLog("Replacing session for \(peerId.prefix(8)) (existing last pong \(Int(Date().timeIntervalSince(existing.lastPong)))s ago)")
                 self.closeSession(peerId: peerId, scheduleReconnect: false, reason: "replaced(new=\(host.hasPrefix("relay:") ? "relay" : host))")
             }
-            if let client = self.acceptingClients.removeValue(forKey: fd) { client.source.cancel() }
             var session = Session(peerId: peerId, host: host, port: port, fd: fd, isClient: self.peerId < peerId)
             session.inboundGeneration = generation
             setNonBlocking(fd)
@@ -242,7 +252,9 @@ extension SyncManager {
             }
             if count == 0 {
                 closeSession(peerId: peerId, scheduleReconnect: true, keepaliveDriven: true, reason: "peerEOF")
-            } else if errno != EAGAIN {
+            } else if errno == EINTR {
+                continue
+            } else if errno != EAGAIN && errno != EWOULDBLOCK {
                 let err = errno
                 appLog("recv error errno=\(err) from \(peerId.prefix(8))")
                 diagnostics.noteError(peerId: peerId, "recvError(\(err))")
@@ -295,8 +307,9 @@ extension SyncManager {
         cancellations.notify(queue: syncQueue) { Darwin.close(session.fd) }
         if sessions.isEmpty { receiveScratch = Data() }
         inFlightHashes.removeValue(forKey: peerId)
-        // Mid-transfer file chunks will never arrive on this socket again.
+        // Mid-transfer file chunks/ACKs will never arrive on this socket again.
         discardIncomingFiles(from: peerId)
+        failFileAckWaiters(for: peerId)
         diagnostics.noteSessionDown(peerId: peerId)
         appLog("Session closed with \(peerId.prefix(8)) reason=\(reason) host=\(session.host.hasPrefix("relay:") ? "relay" : session.host) age=\(String(format: "%.1f", closedAt.timeIntervalSince(session.createdAt)))s lastPong=\(String(format: "%.1f", closedAt.timeIntervalSince(session.lastPong)))s lastInbound=\(String(format: "%.1f", closedAt.timeIntervalSince(session.lastInbound)))s")
         if scheduleReconnect { relayClient?.refreshPeers(userInitiated: false) }
@@ -351,10 +364,16 @@ extension SyncManager {
         guard clientFD >= 0 else { return }
         var hostBuffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN)); inet_ntop(AF_INET, &addr.sin_addr, &hostBuffer, socklen_t(INET_ADDRSTRLEN))
         let host = String(cString: hostBuffer)
+        guard inboundHandshakeSemaphore.wait(timeout: .now()) == .success else {
+            appLog("Inbound connection from \(host) rejected (handshake limit reached)", level: .warning)
+            Darwin.close(clientFD)
+            return
+        }
         setNonBlocking(clientFD)
         appLog("Inbound connection from \(host)")
         scanQueue.async { [weak self] in
             guard let self else { Darwin.close(clientFD); return }
+            defer { self.inboundHandshakeSemaphore.signal() }
             self.performHandshake(fd: clientFD, host: host, port: self.syncPort, inbound: true) { appLog("Inbound handshake failed from \(host): \($0.label)", level: .warning) }
         }
     }
@@ -399,10 +418,14 @@ extension SyncManager {
             while sent < raw.count {
                 let count = Darwin.send(fd, base + sent, raw.count - sent, 0)
                 if count > 0 { sent += count; continue }
+                if count < 0 && errno == EINTR { continue }
                 if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                     var pollFD = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
                     let remain = deadline.timeIntervalSinceNow
-                    guard remain > 0, poll(&pollFD, 1, Int32(remain * 1000)) > 0 else { return false }
+                    guard remain > 0 else { return false }
+                    let rc = poll(&pollFD, 1, Int32(remain * 1000))
+                    if rc == -1 && errno == EINTR { continue }
+                    guard rc > 0 else { return false }
                     continue
                 }
                 return false
@@ -429,7 +452,10 @@ extension SyncManager {
             guard buffer.count <= 4 + maxLength else { return nil }
             var pollFD = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let remain = deadline.timeIntervalSinceNow
-            guard remain > 0, poll(&pollFD, 1, Int32(remain * 1000)) > 0 else { return nil }
+            guard remain > 0 else { return nil }
+            let rc = poll(&pollFD, 1, Int32(remain * 1000))
+            if rc == -1 && errno == EINTR { continue }
+            guard rc > 0 else { return nil }
             // Do not eat a coalesced business frame after hello/welcome. It must
             // remain on the socket for the adopted, budgeted session reader.
             let needed: Int
@@ -439,8 +465,8 @@ extension SyncManager {
                 needed = 4 + length - buffer.count
             }
             let count = scratch.withUnsafeMutableBytes { raw -> Int in guard let base = raw.baseAddress else { return -1 }; return Darwin.recv(fd, base, min(raw.count, needed), 0) }
-            // Non-blocking fd: a spurious wakeup can leave nothing to read.
-            if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { continue }
+            // Non-blocking fd: a spurious wakeup or EINTR can leave nothing to read.
+            if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) { continue }
             guard count > 0 else { return nil }; buffer.append(scratch.prefix(count))
         }
         return nil

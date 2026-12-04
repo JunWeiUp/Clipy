@@ -97,14 +97,22 @@ class SnippetManager {
         self.storageURL = appSupport.appendingPathComponent("snippets.json")
         
         loadSnippets()
-        if folders.isEmpty {
+        if folders.isEmpty && !ClipyProcessRole.isUIWorker && !FileManager.default.fileExists(atPath: storageURL.path) {
             createDefaultSnippets()
         }
         #if CLIPY_CORE_TESTS
         if ProcessInfo.processInfo.environment["CLIPY_WINDOW_SNAPSHOT_DIR"] == nil { registerHotKeys() }
         #else
-        registerHotKeys()
+        if !ClipyProcessRole.isUIWorker { registerHotKeys() }
         #endif
+    }
+
+    func reloadFromDisk(reregisterHotKeys: Bool) {
+        loadSnippets()
+        if reregisterHotKeys && !ClipyProcessRole.isUIWorker {
+            registerHotKeys()
+        }
+        onSnippetsChanged?(folders)
     }
     
     /// Registers every shortcut. The handlers capture **ids only** and re-read
@@ -195,7 +203,9 @@ class SnippetManager {
             try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
             let data = try encoder.encode(folders)
             try data.write(to: storageURL, options: [.atomic])
-            if reregisterHotKeys {
+            if ClipyProcessRole.isUIWorker {
+                UIWorkerClient.shared.sendOneWay(.snippetsSaved(reregisterHotKeys: reregisterHotKeys))
+            } else if reregisterHotKeys {
                 registerHotKeys()
             }
             onSnippetsChanged?(folders)

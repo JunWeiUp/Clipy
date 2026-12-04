@@ -130,7 +130,9 @@ enum SyncRelaySettings {
             let attributes = [kSecValueData as String: Data(updated.utf8)]
             var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
             if status == errSecItemNotFound {
-                var item = query; item[kSecValueData as String] = Data(updated.utf8)
+                var item = query
+                item[kSecValueData as String] = Data(updated.utf8)
+                item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
                 status = SecItemAdd(item as CFDictionary, nil)
             }
             guard status == errSecSuccess else { throw NSError(domain: "SyncRelay", code: Int(status)) }
@@ -144,8 +146,13 @@ enum SyncRelaySettings {
 
 extension SyncManager {
     func restartRelayConfiguration() {
+        if ClipyProcessRole.isUIWorker {
+            UserDefaults.standard.synchronize()
+            UIWorkerClient.shared.sendOneWay(.syncRestartRelay)
+            return
+        }
         syncQueue.async { [self] in
-            relayConfigurationGeneration += 1
+            bumpRelayGeneration()
             relayClient?.stop(); relayClient = nil
             relayConnecting.removeAll()
             for (id, session) in sessions where session.host.hasPrefix("relay:") {
@@ -157,6 +164,10 @@ extension SyncManager {
     }
 
     func refreshRelayPeers() {
+        if ClipyProcessRole.isUIWorker {
+            workerRefreshRelayPeers()
+            return
+        }
         syncQueue.async { [self] in relayClient?.refreshPeers() }
     }
 
@@ -168,7 +179,7 @@ extension SyncManager {
         let token = SyncRelaySettings.token()
         guard token.utf8.count >= 32 else { return }
         let generation = currentGeneration
-        let relayGeneration = relayConfigurationGeneration
+        let relayGeneration = currentRelayGeneration
         let secret: String?
         do {
             secret = try SyncRelaySettings.accessPassword(url: url.absoluteString)
@@ -178,7 +189,7 @@ extension SyncManager {
             port: syncPort, addresses: Self.localIPv4Addresses(), accessPassword: secret) { [weak self] peers in
             guard let self else { return }
             self.syncQueue.async { [self] in
-                guard generation == self.currentGeneration && relayGeneration == self.relayConfigurationGeneration else { return }
+                guard generation == self.currentGeneration && relayGeneration == self.currentRelayGeneration else { return }
                 for peer in peers where self.sessions[peer.id] == nil && !self.relayConnecting.contains(peer.id) {
                     self.relayConnecting.insert(peer.id)
                     self.scanQueue.async {
@@ -186,12 +197,12 @@ extension SyncManager {
                         for host in peer.addresses.prefix(2) {
                             let octets = host.split(separator: ".").compactMap { Int($0) }
                             guard octets.count == 4, Self.isLanIPv4(a: octets[0], b: octets[1]) else { continue }
-                            guard generation == self.currentGeneration && relayGeneration == self.relayConfigurationGeneration else { return }
+                            guard generation == self.currentGeneration && relayGeneration == self.currentRelayGeneration else { return }
                             if self.syncQueue.sync(execute: { self.sessions[peer.id] != nil }) { break }
                             self.dialOnScanQueue(host: host, port: peer.port, reason: "direct", peerId: peer.id, timeout: 0.8, stats: nil)
                         }
                         self.syncQueue.async { [self] in
-                            guard generation == self.currentGeneration && relayGeneration == self.relayConfigurationGeneration else { return }
+                            guard generation == self.currentGeneration && relayGeneration == self.currentRelayGeneration else { return }
                             self.relayConnecting.remove(peer.id)
                             guard self.sessions[peer.id] == nil else { return }
                             self.relayClient?.open(peer: peer.id) { [weak self] fd in
@@ -209,7 +220,7 @@ extension SyncManager {
         }
         client.onPeerAvailable = { [weak self] in
             self?.syncQueue.async { [weak self] in
-                guard let self, generation == self.currentGeneration, relayGeneration == self.relayConfigurationGeneration else { return }
+                guard let self, generation == self.currentGeneration, relayGeneration == self.currentRelayGeneration else { return }
                 self.probeNetworkSessions(trigger: "relayPeerAvailable")
             }
         }
@@ -280,5 +291,11 @@ final class SyncRelayConnectionState: ObservableObject {
             self.peerNames = [:]
             self.presenceKnown = false
         }
+    }
+    func applyWorkerFields(status: Status, onlineDevices: Set<String>, peerNames: [String: String], presenceKnown: Bool) {
+        self.status = status
+        self.onlineDevices = onlineDevices
+        self.peerNames = peerNames
+        self.presenceKnown = presenceKnown
     }
 }

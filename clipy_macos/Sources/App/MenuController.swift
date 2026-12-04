@@ -17,7 +17,9 @@ class MenuController: NSObject {
     private let snippetManager = SnippetManager.shared
 
     /// Skip idle memory reclamation while the control panel is visible.
-    var isMenuBarMenuOpen: Bool { controlPanelStorage?.isVisible == true }
+    var isMenuBarMenuOpen: Bool {
+        ClipyProcessRole.isResidentHost ? UIWorkerHost.shared.isControlPanelVisible : (controlPanelStorage?.isVisible == true)
+    }
     /// The live instance (MenuController is created by AppDelegate, not a
     /// singleton). The idle memory monitor reads the panel visibility through
     /// it, from the main thread only.
@@ -27,7 +29,13 @@ class MenuController: NSObject {
         super.init()
         MenuController.active = self
         setupStatusItem()
-        MenuBarOverflowManager.shared.start()
+        if ClipyProcessRole.isResidentHost {
+            UIWorkerHost.shared.onPanelVisibilityChanged = { [weak self] visible in
+                self?.statusItem.button?.state = visible ? .on : .off
+            }
+        } else {
+            MenuBarOverflowManager.shared.start()
+        }
         setupClipboardObserver()
         setupSnippetObserver()
         setupHotKeyObserver()
@@ -56,6 +64,10 @@ class MenuController: NSObject {
     }
     
     private func showFolderMenu(_ folder: SnippetFolder) {
+        if ClipyProcessRole.isResidentHost {
+            UIWorkerHost.shared.showFolderMenu(folderId: folder.id, mouseLocation: NSEvent.mouseLocation)
+            return
+        }
         let menu = buildSnippetSubmenu(for: folder)
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
@@ -121,13 +133,12 @@ class MenuController: NSObject {
         statusItem.autosaveName = Self.statusItemAutosaveName
 
         if let button = statusItem.button {
-            // 使用 SF Symbol 替代 emoji，与系统菜单栏图标风格统一。
-            let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-            button.image = NSImage(
-                systemSymbolName: "clipboard",
-                accessibilityDescription: NSLocalizedString("Clipy", comment: "status item accessibility")
-            )?.withSymbolConfiguration(config)
+            // Static alpha-only CoreGraphics template bitmap: avoids loading CoreSVG /
+            // SF Symbols catalogs and wide-gamut ColorSync LUTs (~2–6 MB saved in the
+            // resident agent) while matching the native monochrome clipboard silhouette.
+            button.image = Self.makeStatusBarClipboardIcon()
             button.image?.isTemplate = true
+            button.image?.accessibilityDescription = "Clipy"
             button.target = self
             button.action = #selector(statusButtonClicked(_:))
             button.sendAction(on: [.leftMouseUp])
@@ -140,13 +151,86 @@ class MenuController: NSObject {
             }
         }
     }
-    
+
+    /// 18×18 pt (@2x 36×36 px) alpha-only monochrome template clipboard glyph.
+    private static func makeStatusBarClipboardIcon() -> NSImage {
+        let width = 36
+        let height = 36
+        let cs = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue
+        ) else {
+            return NSImage(size: NSSize(width: 18, height: 18))
+        }
+        ctx.setShouldAntialias(true)
+        ctx.setStrokeColor(gray: 1.0, alpha: 1.0)
+        ctx.setFillColor(gray: 1.0, alpha: 1.0)
+
+        // Outer clipboard board (rounded rect, stroked 2.6 px at @2x = 1.3 pt)
+        let board = CGRect(x: 7.5, y: 4.5, width: 21.0, height: 24.5)
+        let boardPath = CGPath(roundedRect: board, cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
+        ctx.addPath(boardPath)
+        ctx.setLineWidth(2.6)
+        ctx.strokePath()
+
+        // Clear notch at top center where the clip sits, then draw the rounded clip cap.
+        ctx.saveGState()
+        ctx.setBlendMode(.clear)
+        ctx.fill(CGRect(x: 12.5, y: 26.5, width: 11.0, height: 5.5))
+        ctx.restoreGState()
+
+        let clip = CGRect(x: 13.0, y: 26.5, width: 10.0, height: 5.2)
+        let clipPath = CGPath(roundedRect: clip, cornerWidth: 2.4, cornerHeight: 2.4, transform: nil)
+        ctx.addPath(clipPath)
+        ctx.setLineWidth(2.4)
+        ctx.strokePath()
+
+        // Two subtle lines representing clipboard content
+        ctx.setLineWidth(2.2)
+        ctx.setLineCap(.round)
+        ctx.move(to: CGPoint(x: 12.5, y: 19.0))
+        ctx.addLine(to: CGPoint(x: 23.5, y: 19.0))
+        ctx.move(to: CGPoint(x: 12.5, y: 13.0))
+        ctx.addLine(to: CGPoint(x: 20.5, y: 13.0))
+        ctx.strokePath()
+
+        guard let cgImage = ctx.makeImage() else {
+            return NSImage(size: NSSize(width: 18, height: 18))
+        }
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: 18, height: 18))
+        image.isTemplate = true
+        return image
+    }
+
+    private func anchorRect(for button: NSStatusBarButton) -> CGRect? {
+        guard let buttonWindow = button.window else { return nil }
+        return buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+    }
+
     func showControlPanel() {
         guard let button = statusItem.button else { return }
+        if ClipyProcessRole.isResidentHost {
+            guard let rect = anchorRect(for: button) else { return }
+            let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            UIWorkerHost.shared.showControlPanel(anchorRect: rect, previousAppPID: frontPID)
+            return
+        }
         controlPanel.show(from: button)
     }
 
     @objc private func statusButtonClicked(_ sender: NSStatusBarButton) {
+        if ClipyProcessRole.isResidentHost {
+            guard let rect = anchorRect(for: sender) else { return }
+            let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            UIWorkerHost.shared.toggleControlPanel(anchorRect: rect, previousAppPID: frontPID)
+            return
+        }
         controlPanel.toggle(from: sender)
     }
 
@@ -242,71 +326,15 @@ class MenuController: NSObject {
     }
 
     func sendText(to peerId: String) {
-        // Resolve display name for the dialog title
-        let deviceName = SyncManager.shared.availableDeviceEntries.first(where: { $0.peerId == peerId })?.displayName ?? peerId
-        appLog("Send Text clicked for peer: \(peerId)")
-
-        let alert = NSAlert()
-        alert.messageText = L10n.format(.chooseTextToSend, deviceName)
-        alert.informativeText = L10n.t(.sendTextHint)
-        alert.addButton(withTitle: L10n.t(.send))
-        alert.addButton(withTitle: L10n.t(.cancel))
-
-        let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 96))
-        textField.stringValue = NSPasteboard.general.string(forType: .string) ?? ""
-        textField.placeholderString = L10n.t(.enterTextToSend)
-        textField.isEditable = true
-        textField.isSelectable = true
-        textField.isBezeled = true
-        textField.bezelStyle = .roundedBezel
-        textField.maximumNumberOfLines = 0
-        textField.cell?.wraps = true
-        textField.cell?.isScrollable = true
-        alert.accessoryView = textField
-
-        let response = AppWindowPresentation.runModal(alert)
-        guard response == .alertFirstButtonReturn else { return }
-
-        let content = textField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !content.isEmpty else { return }
-
-        let hash = ClipboardManager.shared.contentHashForPlainText(content) ?? UUID().uuidString
-        SyncManager.shared.sendTextToPeer(content, hash: hash, peerId: peerId) { success in
-            if !success {
-                Self.showSendFailedAlert()
-            }
-        }
+        DeviceSendDialogs.sendText(to: peerId)
     }
 
     func sendFile(to peerId: String) {
-        let deviceName = SyncManager.shared.availableDeviceEntries.first(where: { $0.peerId == peerId })?.displayName ?? peerId
-        appLog("Send File clicked for peer: \(peerId)")
-
-        let openPanel = NSOpenPanel()
-        openPanel.canChooseFiles = true
-        openPanel.canChooseDirectories = true
-        openPanel.allowsMultipleSelection = false
-        openPanel.message = L10n.format(.chooseFileToSend, deviceName)
-        openPanel.prompt = L10n.t(.send)
-
-        // Use runModal to ensure the dialog appears and blocks until a choice is made
-        let response = AppWindowPresentation.runModal(openPanel)
-        if response == .OK, let url = openPanel.url {
-            appLog("Selected file: \(url.lastPathComponent), sending...")
-            SyncManager.shared.sendFileToPeer(at: url, peerId: peerId) { success, error in
-                if !success {
-                    Self.showSendFailedAlert(detail: error.map { _ in L10n.t(.folderSendPreparationFailed) })
-                }
-            }
-        }
+        DeviceSendDialogs.sendFile(to: peerId)
     }
 
     private static func showSendFailedAlert(detail: String? = nil) {
-        let alert = NSAlert()
-        alert.messageText = detail ?? L10n.t(.sendFailed)
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: L10n.t(.ok))
-        AppWindowPresentation.runModal(alert)
+        DeviceSendDialogs.showSendFailedAlert(detail: detail)
     }
     
     @objc private func openNotifications() {
@@ -350,21 +378,27 @@ class MenuController: NSObject {
     }
 
     @objc private func registerGlobalHotKeys() {
+        _ = registerGlobalHotKeysAndReturnWordStatus()
+    }
+
+    @discardableResult
+    func registerGlobalHotKeysAndReturnWordStatus() -> Bool {
         SearchGlobalHotKeyManager.register()
-        WordGlobalHotKeyManager.register()
+        let wordOK = WordGlobalHotKeyManager.register()
         ScreenshotGlobalHotKeyManager.register()
+        return wordOK
     }
 
     @objc private func startScreenshotRegion() {
-        ScreenshotSessionCoordinator.shared.startCapture(mode: .region, fromMenu: true)
+        MainActor.assumeIsolated { ScreenshotSessionCoordinator.shared.startCapture(mode: .region, fromMenu: true) }
     }
 
     @objc private func startScreenshotWindow() {
-        ScreenshotSessionCoordinator.shared.startCapture(mode: .window, fromMenu: true)
+        MainActor.assumeIsolated { ScreenshotSessionCoordinator.shared.startCapture(mode: .window, fromMenu: true) }
     }
 
     @objc private func startScreenshotFullscreen() {
-        ScreenshotSessionCoordinator.shared.startCapture(mode: .fullscreen, fromMenu: true)
+        MainActor.assumeIsolated { ScreenshotSessionCoordinator.shared.startCapture(mode: .fullscreen, fromMenu: true) }
     }
 
 }

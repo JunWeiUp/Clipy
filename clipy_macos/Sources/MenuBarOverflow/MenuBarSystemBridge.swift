@@ -13,25 +13,45 @@ final class MenuBarSystemBridge {
     private typealias List = @convention(c) (Int32, Int32, Int32, UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<Int32>) -> Int32
     private typealias Rect = @convention(c) (Int32, UInt32, UnsafeMutablePointer<CGRect>) -> Int32
     private let handle: UnsafeMutableRawPointer?
+    private let cgsMainConnectionID: Connection?
+    private let cgsGetWindowCount: Count?
+    private let cgsGetProcessMenuBarWindowList: List?
+    private let cgsGetScreenRectForWindow: Rect?
 
-    init() { handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL) }
+    init() {
+        let opened = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL)
+        handle = opened
+        if let opened,
+           let c = dlsym(opened, "CGSMainConnectionID"),
+           let n = dlsym(opened, "CGSGetWindowCount"),
+           let l = dlsym(opened, "CGSGetProcessMenuBarWindowList"),
+           let r = dlsym(opened, "CGSGetScreenRectForWindow") {
+            cgsMainConnectionID = unsafeBitCast(c, to: Connection.self)
+            cgsGetWindowCount = unsafeBitCast(n, to: Count.self)
+            cgsGetProcessMenuBarWindowList = unsafeBitCast(l, to: List.self)
+            cgsGetScreenRectForWindow = unsafeBitCast(r, to: Rect.self)
+        } else {
+            cgsMainConnectionID = nil
+            cgsGetWindowCount = nil
+            cgsGetProcessMenuBarWindowList = nil
+            cgsGetScreenRectForWindow = nil
+        }
+    }
     deinit { if let handle { dlclose(handle) } }
 
     func windows() -> [Window] {
-        guard let handle,
-              let c = dlsym(handle, "CGSMainConnectionID"),
-              let n = dlsym(handle, "CGSGetWindowCount"),
-              let l = dlsym(handle, "CGSGetProcessMenuBarWindowList"),
-              let r = dlsym(handle, "CGSGetScreenRectForWindow") else { return [] }
-        let connection = unsafeBitCast(c, to: Connection.self)()
+        guard let cgsMainConnectionID,
+              let cgsGetWindowCount,
+              let cgsGetProcessMenuBarWindowList,
+              let rect = cgsGetScreenRectForWindow else { return [] }
+        let connection = cgsMainConnectionID()
         var count: Int32 = 0
-        guard unsafeBitCast(n, to: Count.self)(connection, 0, &count) == 0,
+        guard cgsGetWindowCount(connection, 0, &count) == 0,
               count > 0, count <= 16_384 else { return [] }
         var ids = [UInt32](repeating: 0, count: Int(count))
         var actual: Int32 = 0
-        guard unsafeBitCast(l, to: List.self)(connection, 0, count, &ids, &actual) == 0,
+        guard cgsGetProcessMenuBarWindowList(connection, 0, count, &ids, &actual) == 0,
               actual >= 0, actual <= count else { return [] }
-        let rect = unsafeBitCast(r, to: Rect.self)
         return ids.prefix(Int(actual)).compactMap { id in
             var frame = CGRect.zero
             guard rect(connection, id, &frame) == 0, frame.width > 0, frame.height > 0 else { return nil }

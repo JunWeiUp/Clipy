@@ -406,6 +406,7 @@ final class HistoryRepository {
     /// happen while the DB queue is held or every reader blocks behind it.
     private func insertOrReplaceLocked(_ entry: HistoryEntry, preserveExistingMetadata: Bool) -> Bool {
         guard let db else { return false }
+        guard sqliteExec(db, "BEGIN IMMEDIATE", context: "history insertOrReplace begin") else { return false }
 
         var finalEntry = entry
 
@@ -418,8 +419,6 @@ final class HistoryRepository {
                     finalEntry.searchIndex = existing.searchIndex
                 }
             }
-            // A failed delete is logged inside; the insert below still runs so the
-            // new copy is not lost, and the duplicate is pruned on the next trim.
             _ = deleteMatchingLocked(item: existing.item, contentHash: existing.contentHash)
         }
 
@@ -432,6 +431,7 @@ final class HistoryRepository {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             sqliteLogFailure(db, "history insert prepare")
+            sqliteExec(db, "ROLLBACK", context: "history insertOrReplace rollback")
             return false
         }
         defer { sqlite3_finalize(stmt) }
@@ -457,6 +457,11 @@ final class HistoryRepository {
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             sqliteLogFailure(db, "history insert")
+            sqliteExec(db, "ROLLBACK", context: "history insertOrReplace rollback")
+            return false
+        }
+        guard sqliteExec(db, "COMMIT", context: "history insertOrReplace commit") else {
+            sqliteExec(db, "ROLLBACK", context: "history insertOrReplace rollback")
             return false
         }
         return true
@@ -477,7 +482,7 @@ final class HistoryRepository {
                 sqliteLogFailure(db, "history delete-by-hash")
                 return false
             }
-            return true
+            return sqlite3_changes(db) > 0
         }
 
         let kind = serializer.itemKind(for: item)
@@ -512,7 +517,7 @@ final class HistoryRepository {
             sqliteLogFailure(db, "history delete-matching")
             return false
         }
-        return true
+        return sqlite3_changes(db) > 0
     }
 
     private func findMatchingLocked(item: HistoryItem, contentHash: String?) -> HistoryEntry? {

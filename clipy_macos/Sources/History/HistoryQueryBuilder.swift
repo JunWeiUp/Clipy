@@ -37,8 +37,8 @@ final class HistoryQueryBuilder {
                 conditions.append("item_type IN (\(sqlTypeList(for: filters.typeFilter)))")
             }
             if let sourceApp = filters.sourceApp, !sourceApp.isEmpty {
-                conditions.append("source_app LIKE ? COLLATE NOCASE")
-                bindValues.append((bindIndex, .text("%\(sourceApp)%")))
+                conditions.append("source_app LIKE ? ESCAPE '\\' COLLATE NOCASE")
+                bindValues.append((bindIndex, .text("%\(Self.escapeLike(sourceApp))%")))
                 bindIndex += 1
             }
             if filters.pinnedOnly {
@@ -48,10 +48,11 @@ final class HistoryQueryBuilder {
                 conditions.append("item_type = 'text' AND text_preview LIKE '%://%'")
             }
             if let pathContains = filters.pathContains, !pathContains.isEmpty {
-                conditions.append("(files_json LIKE ? OR media_path LIKE ?)")
-                bindValues.append((bindIndex, .text("%\(pathContains)%")))
+                let escaped = "%\(Self.escapeLike(pathContains))%"
+                conditions.append("(files_json LIKE ? ESCAPE '\\' OR media_path LIKE ? ESCAPE '\\')")
+                bindValues.append((bindIndex, .text(escaped)))
                 bindIndex += 1
-                bindValues.append((bindIndex, .text("%\(pathContains)%")))
+                bindValues.append((bindIndex, .text(escaped)))
                 bindIndex += 1
             }
             if filters.dateFilter != .all {
@@ -65,12 +66,12 @@ final class HistoryQueryBuilder {
 
         if let textQuery, !textQuery.isEmpty {
             conditions.append("""
-            (text_preview LIKE ? COLLATE NOCASE
-             OR search_index LIKE ? COLLATE NOCASE
-             OR source_app LIKE ? COLLATE NOCASE
-             OR files_json LIKE ? COLLATE NOCASE)
+            (text_preview LIKE ? ESCAPE '\\' COLLATE NOCASE
+             OR search_index LIKE ? ESCAPE '\\' COLLATE NOCASE
+             OR source_app LIKE ? ESCAPE '\\' COLLATE NOCASE
+             OR files_json LIKE ? ESCAPE '\\' COLLATE NOCASE)
             """)
-            let pattern = "%\(textQuery)%"
+            let pattern = "%\(Self.escapeLike(textQuery))%"
             for _ in 0..<4 {
                 bindValues.append((bindIndex, .text(pattern)))
                 bindIndex += 1
@@ -89,10 +90,17 @@ final class HistoryQueryBuilder {
         sql += beforeRowid == nil ? " ORDER BY is_pinned DESC, date DESC" : " ORDER BY rowid DESC"
         if limit != Int.max {
             sql += " LIMIT ?"
-            bindValues.append((bindIndex, .int(Int32(limit))))
+            bindValues.append((bindIndex, .int(Int32(clamping: limit))))
         }
 
         return BuiltQuery(sql: sql, bindValues: bindValues)
+    }
+
+    private static func escapeLike(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
     }
 
     /// Maps a content type filter to the corresponding SQL `IN (...)` literal list.

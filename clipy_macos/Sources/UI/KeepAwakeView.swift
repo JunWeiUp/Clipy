@@ -380,8 +380,8 @@ struct KeepAwakeView: View {
             ForEach(assertions) { item in
                 divider
                 HStack(spacing: 10) {
-                    Image(systemName: item.pid == getpid() ? "sun.max.fill" : "app.dashed")
-                        .foregroundStyle(item.pid == getpid() ? AppColor.accent : WordsV3Style.text3)
+                    Image(systemName: ClipyProcessRole.isOwnProcess(item.pid) ? "sun.max.fill" : "app.dashed")
+                        .foregroundStyle(ClipyProcessRole.isOwnProcess(item.pid) ? AppColor.accent : WordsV3Style.text3)
                         .frame(width: 16)
                     Text(item.process).font(.system(size: 12.5, weight: .medium))
                     Text(item.name).font(.system(size: 12)).foregroundStyle(WordsV3Style.text3).lineLimit(1).truncationMode(.middle)

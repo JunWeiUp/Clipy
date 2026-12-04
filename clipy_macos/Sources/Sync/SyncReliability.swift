@@ -145,6 +145,11 @@ extension SyncManager {
     }
 
     func refreshPendingDelivery(for peerId: String) {
+        if ClipyProcessRole.isUIWorker {
+            UserDefaults.standard.synchronize()
+            UIWorkerClient.shared.sendOneWay(.syncRefreshPendingDelivery(peerId: peerId))
+            return
+        }
         syncQueue.async { [weak self] in self?.flushPending(for: peerId) }
     }
 

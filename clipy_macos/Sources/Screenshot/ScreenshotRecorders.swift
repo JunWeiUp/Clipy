@@ -159,6 +159,10 @@ final class ScreenshotRecorder: NSObject {
     func pauseRecording() { engine?.pauseRecording() }
     func resumeRecording() { engine?.resumeRecording() }
     var isRecording: Bool { engine?.state == .recording || engine?.state == .paused }
+    /// True from recording startup through async MP4 finalization and overlay teardown.
+    var isActive: Bool {
+        engine != nil || hudPanel != nil || selectionBorder != nil || recordingStatusItem != nil
+    }
 
     // MARK: - Completion
 
@@ -247,6 +251,8 @@ final class ScreenshotScroller {
     private weak var overlay: OverlayWindowController?
     private var controller: ScrollCaptureController?
     private var previewPanel: ScrollCapturePreviewPanel?
+    /// True while a scroll-capture session or its live preview is active.
+    var isActive: Bool { controller != nil || previewPanel != nil }
     /// Called once with the final stitched image (nil if the session produced nothing).
     var onCompleted: ((NSImage?) -> Void)?
 

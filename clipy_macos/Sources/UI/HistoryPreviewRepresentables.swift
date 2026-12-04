@@ -6,18 +6,100 @@ import WebKit
 struct PDFFilePreviewRepresentable: NSViewRepresentable {
     let url: URL
 
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeNSView(context: Context) -> PDFView {
         let pdfView = PDFView()
         pdfView.autoScales = true
         pdfView.displayMode = .singlePageContinuous
         pdfView.displayDirection = .vertical
         pdfView.backgroundColor = .textBackgroundColor
-        pdfView.document = PDFDocument(url: url)
+        context.coordinator.load(url: url, into: pdfView)
         return pdfView
     }
 
     func updateNSView(_ pdfView: PDFView, context: Context) {
-        pdfView.document = PDFDocument(url: url)
+        context.coordinator.load(url: url, into: pdfView)
+    }
+
+    final class Coordinator {
+        private var loadedPath: String?
+
+        func load(url: URL, into pdfView: PDFView) {
+            guard loadedPath != url.path else { return }
+            loadedPath = url.path
+            pdfView.document = PDFDocument(url: url)
+        }
+    }
+}
+
+struct PDFDataPreviewRepresentable: NSViewRepresentable {
+    let key: String
+    let data: Data
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> PDFView {
+        let pdfView = PDFView()
+        pdfView.autoScales = true
+        pdfView.displayMode = .singlePageContinuous
+        pdfView.displayDirection = .vertical
+        pdfView.backgroundColor = .textBackgroundColor
+        context.coordinator.load(key: key, data: data, into: pdfView)
+        return pdfView
+    }
+
+    func updateNSView(_ pdfView: PDFView, context: Context) {
+        context.coordinator.load(key: key, data: data, into: pdfView)
+    }
+
+    final class Coordinator {
+        private var loadedKey: String?
+
+        func load(key: String, data: Data, into pdfView: PDFView) {
+            guard loadedKey != key else { return }
+            loadedKey = key
+            pdfView.document = PDFDocument(data: data)
+        }
+    }
+}
+
+/// Hardens HTML history/file previews against untrusted clipboard/LAN content:
+/// disables JavaScript, uses an ephemeral non-persistent data store, blocks all
+/// network/external navigations, and injects a strict Content-Security-Policy.
+enum HTMLPreviewSecurity {
+    static let cspMeta = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">"
+
+    static func makeConfiguration() -> WKWebViewConfiguration {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
+        return configuration
+    }
+
+    static func wrapWithCSP(_ html: String) -> String {
+        if let range = html.range(of: "<head>", options: .caseInsensitive) {
+            var copy = html
+            copy.insert(contentsOf: cspMeta, at: range.upperBound)
+            return copy
+        }
+        return "<!doctype html><html><head>\(cspMeta)</head><body>\(html)</body></html>"
+    }
+
+    final class NavigationDelegate: NSObject, WKNavigationDelegate {
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            // Allow only the initial `loadHTMLString(..., baseURL: nil)` (`about:blank`).
+            if navigationAction.navigationType == .other,
+               navigationAction.request.url?.absoluteString == "about:blank" {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
+        }
     }
 }
 
@@ -29,8 +111,8 @@ struct HTMLPreviewRepresentable: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> WKWebView {
-        let configuration = WKWebViewConfiguration()
-        let webView = WKWebView(frame: .zero, configuration: configuration)
+        let webView = WKWebView(frame: .zero, configuration: HTMLPreviewSecurity.makeConfiguration())
+        webView.navigationDelegate = context.coordinator.navigationDelegate
         webView.setValue(false, forKey: "drawsBackground")
         context.coordinator.load(html: html, into: webView)
         return webView
@@ -41,12 +123,13 @@ struct HTMLPreviewRepresentable: NSViewRepresentable {
     }
 
     final class Coordinator {
+        let navigationDelegate = HTMLPreviewSecurity.NavigationDelegate()
         private var loadedHTML: String?
 
         func load(html: String, into webView: WKWebView) {
             guard loadedHTML != html else { return }
             loadedHTML = html
-            webView.loadHTMLString(html, baseURL: nil)
+            webView.loadHTMLString(HTMLPreviewSecurity.wrapWithCSP(html), baseURL: nil)
         }
     }
 }
@@ -59,8 +142,8 @@ struct HTMLFilePreviewRepresentable: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> WKWebView {
-        let configuration = WKWebViewConfiguration()
-        let webView = WKWebView(frame: .zero, configuration: configuration)
+        let webView = WKWebView(frame: .zero, configuration: HTMLPreviewSecurity.makeConfiguration())
+        webView.navigationDelegate = context.coordinator.navigationDelegate
         webView.setValue(false, forKey: "drawsBackground")
         context.coordinator.load(url: url, into: webView)
         return webView
@@ -71,12 +154,16 @@ struct HTMLFilePreviewRepresentable: NSViewRepresentable {
     }
 
     final class Coordinator {
+        let navigationDelegate = HTMLPreviewSecurity.NavigationDelegate()
         private var loadedPath: String?
 
         func load(url: URL, into webView: WKWebView) {
             guard loadedPath != url.path else { return }
             loadedPath = url.path
-            webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+            // Never grant WebKit `allowingReadAccessTo:` on parent directories (e.g. ~/Downloads/Clipy).
+            // Read bounded bytes locally and render sandboxed with `baseURL: nil` + strict CSP.
+            let html = HistoryPreviewSupport.readTextFile(at: url)?.content ?? ""
+            webView.loadHTMLString(HTMLPreviewSecurity.wrapWithCSP(html), baseURL: nil)
         }
     }
 }
@@ -246,6 +333,35 @@ enum HistoryPreviewSupport {
         return .other
     }
 
+    /// Slices `data` up to `maxBytes` without splitting a trailing multi-byte UTF-8 sequence,
+    /// preventing valid UTF-8 (e.g. CJK) from failing strict UTF-8 decode and falling back to mojibake.
+    static func utf8SafePrefix(_ data: Data, maxBytes: Int) -> Data {
+        guard data.count > maxBytes, maxBytes > 0 else { return data }
+        var end = maxBytes
+        // Walk back past trailing continuation bytes (10xxxxxx) to find the lead byte.
+        var back = 0
+        while end > 0 && back < 4 && (data[data.index(data.startIndex, offsetBy: end - 1)] & 0xC0) == 0x80 {
+            end -= 1
+            back += 1
+        }
+        if end > 0 {
+            let lead = data[data.index(data.startIndex, offsetBy: end - 1)]
+            let expectedLen: Int
+            if (lead & 0x80) == 0 { expectedLen = 1 }
+            else if (lead & 0xE0) == 0xC0 { expectedLen = 2 }
+            else if (lead & 0xF0) == 0xE0 { expectedLen = 3 }
+            else if (lead & 0xF8) == 0xF0 { expectedLen = 4 }
+            else { expectedLen = 1 }
+            let available = maxBytes - (end - 1)
+            if available < expectedLen {
+                end -= 1
+            } else {
+                end = maxBytes
+            }
+        }
+        return Data(data.prefix(end))
+    }
+
     static func textString(from data: Data) -> String? {
         if let string = String(data: data, encoding: .utf8) { return string }
         if let string = String(data: data, encoding: .utf16) { return string }
@@ -259,7 +375,7 @@ enum HistoryPreviewSupport {
     static func readTextFile(at url: URL) -> (content: String, truncated: Bool)? {
         guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return nil }
         let truncated = data.count > maxTextPreviewBytes
-        let slice = truncated ? Data(data.prefix(maxTextPreviewBytes)) : data
+        let slice = truncated ? utf8SafePrefix(data, maxBytes: maxTextPreviewBytes) : data
         guard let content = textString(from: slice) else { return nil }
         return (content, truncated)
     }
@@ -280,8 +396,8 @@ enum HistoryPreviewSupport {
         let truncated = text.utf8.count > maxTextPreviewBytes
         let content: String
         if truncated, let data = text.data(using: .utf8) {
-            let slice = data.prefix(maxTextPreviewBytes)
-            content = textString(from: Data(slice)) ?? String(text.prefix(swiftUITextThreshold))
+            let slice = utf8SafePrefix(data, maxBytes: maxTextPreviewBytes)
+            content = textString(from: slice) ?? String(text.prefix(swiftUITextThreshold))
         } else {
             content = text
         }
@@ -334,7 +450,7 @@ enum HistoryPreviewSupport {
     static func isLikelyPlainTextFile(at url: URL) -> Bool {
         guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
               !data.isEmpty else { return false }
-        let sample = Data(data.prefix(4096))
+        let sample = utf8SafePrefix(data, maxBytes: 4096)
         guard let text = textString(from: sample) else { return false }
         let nonPrintable = text.unicodeScalars.filter { scalar in
             switch scalar.value {
@@ -358,16 +474,13 @@ enum HistoryPreviewSupport {
         switch item {
         case .pdf, .html:
             return true
-        case .text(let str):
-            if looksLikeHTML(str) { return true }
+        case .text:
             return true
         case .files(let urls):
             guard urls.count == 1 else { return false }
             switch fileKind(for: urls[0]) {
             case .pdf, .html, .json, .markdown, .plainText:
                 return true
-            case .other:
-                return isLikelyPlainTextFile(at: urls[0])
             default:
                 return false
             }
@@ -375,5 +488,4 @@ enum HistoryPreviewSupport {
             return false
         }
     }
-
 }

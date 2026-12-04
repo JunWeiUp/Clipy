@@ -420,6 +420,11 @@ final class SearchViewModel: ObservableObject {
         performSearch(immediate: true)
     }
 
+    func togglePin(_ entry: HistoryEntry) {
+        ClipboardManager.shared.togglePin(for: entry)
+        performSearch(immediate: true)
+    }
+
     func revealInFinder(_ entry: HistoryEntry) {
         ClipboardManager.shared.revealInFinder(for: entry)
     }
@@ -822,7 +827,8 @@ struct SearchView: View {
                         .onAppear { viewModel.onResultRowAppear(result) }
                         .onTapGesture {
                             let event = NSApp.currentEvent
-                            viewModel.selectRow(result.id, modifiers: event?.modifierFlags ?? [])
+                            let modifiers = event?.modifierFlags ?? NSEvent.modifierFlags
+                            viewModel.selectRow(result.id, modifiers: modifiers)
                             if event?.clickCount == 2 {
                                 viewModel.applyAction(.pasteAndClose, to: result.entry)
                             }
@@ -978,9 +984,9 @@ struct SearchView: View {
         }
         Divider()
         if viewModel.isPinned(entry) {
-            Button(L10n.t(.unpinFromTop)) { viewModel.togglePinSelected() }
+            Button(L10n.t(.unpinFromTop)) { viewModel.togglePin(entry) }
         } else {
-            Button(L10n.t(.pinToTop)) { viewModel.togglePinSelected() }
+            Button(L10n.t(.pinToTop)) { viewModel.togglePin(entry) }
         }
         Button(L10n.t(.delete), role: .destructive) {
             viewModel.selectedIDs = [entry.id]
@@ -1006,7 +1012,7 @@ struct SearchView: View {
         items.append(.separator)
         items.append(.init(title: L10n.t(.saveAsSnippet)) { [viewModel] in viewModel.saveAsSnippet(entry) })
         items.append(.separator)
-        items.append(.init(title: L10n.t(entry.isPinned ? .unpinFromTop : .pinToTop)) { [viewModel] in viewModel.togglePinSelected() })
+        items.append(.init(title: L10n.t(entry.isPinned ? .unpinFromTop : .pinToTop)) { [viewModel] in viewModel.togglePin(entry) })
         items.append(.init(title: L10n.t(.delete)) { [viewModel] in
             viewModel.selectedIDs = [entry.id]
             viewModel.deleteSelected()
@@ -1162,7 +1168,7 @@ struct SearchView: View {
             return NSItemProvider(object: text as NSString)
         case .image(let path):
             if let data = HistoryMediaStore.shared.data(at: path) {
-                return NSItemProvider(item: data as NSSecureCoding, typeIdentifier: UTType.tiff.identifier)
+                return NSItemProvider(item: data as NSSecureCoding, typeIdentifier: UTType.png.identifier)
             }
             return NSItemProvider()
         case .files(let urls):
@@ -1245,6 +1251,10 @@ private struct SearchKeyHandler: NSViewRepresentable {
         context.coordinator.installMonitor(for: view)
     }
 
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.removeMonitor()
+    }
+
     final class Coordinator {
         var viewModel: SearchViewModel
         private weak var view: KeyCatcherView?
@@ -1264,9 +1274,16 @@ private struct SearchKeyHandler: NSViewRepresentable {
                 }
                 return
             }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, event.window === window else { return event }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak window] event in
+                guard let self, let window, event.window === window else { return event }
                 return self.handle(event: event)
+            }
+        }
+
+        func removeMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
             }
         }
 

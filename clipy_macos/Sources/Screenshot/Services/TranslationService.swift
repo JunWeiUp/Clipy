@@ -124,15 +124,16 @@ enum TranslationService {
                 installed[lang.code] = false
             }
 
+            let snapshot = installed
             await MainActor.run {
                 // Only cache if we found at least one installed language.
                 // If the Translation framework wasn't ready (e.g. right after
                 // launch), all languages come back as not-installed — don't
                 // cache that or the popover stays empty for the whole session.
-                if installed.values.contains(true) {
-                    cachedAppleAvailability = installed
+                if snapshot.values.contains(true) {
+                    cachedAppleAvailability = snapshot
                 }
-                completion(installed)
+                completion(snapshot)
             }
         }
     }

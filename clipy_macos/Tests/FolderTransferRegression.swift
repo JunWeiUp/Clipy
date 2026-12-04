@@ -206,9 +206,15 @@ private func runFolderWireRegression(source: URL, archive: URL, sandbox: URL, ex
         right.handleFileMeta(badCount, from: "left")
         precondition(right.incomingFiles.isEmpty, "invalid chunk count accepted")
         right.handleFileMeta(valid, from: "left")
-        let state = right.incomingFiles["../remote-path"]!
+        let key = SyncManager.IncomingFileKey(peerId: "left", fileId: "../remote-path")
+        let state = right.incomingFiles[key]!
         precondition(state.partURL.deletingLastPathComponent().standardizedFileURL.path == rightDir.standardizedFileURL.path,
                      "remote fileId escaped receive directory")
+        // Cross-peer isolation: another peer sending the same fileId cannot abort left's transfer.
+        right.handleFileMeta(valid, from: "other-peer")
+        precondition(right.incomingFiles[key] != nil, "cross-peer fileId collision aborted peer transfer")
+        right.discardIncomingFiles(from: "other-peer")
+        precondition(right.incomingFiles[key] != nil, "other-peer cleanup aborted left's transfer")
         var chunk = SyncEnvelope.make(type: SyncType.fileChunk, peerId: "left", payload: left.encryptBytes(Data([0, 0, 0, 1, 7])))
         chunk.msgId = "../remote-path" // Index 1 arriving before index 0 must abort.
         right.handleFileChunk(chunk, from: "left")

@@ -56,7 +56,15 @@ final class SyncManager: NSObject {
     }
 
     let diagnostics = SyncDiagnostics()
-    var relayConfigurationGeneration = 0
+    private var relayConfigurationGenerationStorage = 0
+    var currentRelayGeneration: Int {
+        scanStateLock.lock(); defer { scanStateLock.unlock() }
+        return relayConfigurationGenerationStorage
+    }
+    func bumpRelayGeneration() {
+        scanStateLock.lock(); relayConfigurationGenerationStorage &+= 1; scanStateLock.unlock()
+    }
+    let inboundHandshakeSemaphore = DispatchSemaphore(value: 16)
     static let defaultEncryptionKey = SymmetricKey(data: SHA256.hash(data: Data("ClipySyncSecret2026".utf8)))
 
 
@@ -124,7 +132,6 @@ final class SyncManager: NSObject {
     var listenerClosing = false
     var listenerStartRequested = false
     var listenerRequestedPort: UInt16?
-    var acceptingClients: [Int32: (host: String, buffer: Data, source: DispatchSourceRead)] = [:]
     var inFlightHashes: [String: Set<String>] = [:]
     var staleRetryState: [String: (count: Int, lastAt: Date)] = [:]
     var lastHistoryFetchResponse: [String: Date] = [:]
@@ -153,8 +160,13 @@ final class SyncManager: NSObject {
         var received: Set<Int> = []
         var idleWork: DispatchWorkItem?
     }
-    var incomingFiles: [String: IncomingFileState] = [:]
-    var fileAckWaiters: [String: (Bool) -> Void] = [:]
+    struct IncomingFileKey: Hashable {
+        let peerId: String
+        let fileId: String
+    }
+
+    var incomingFiles: [IncomingFileKey: IncomingFileState] = [:]
+    var fileAckWaiters: [IncomingFileKey: (Bool) -> Void] = [:]
     let fileTransferQueue = DispatchQueue(label: "com.clipy.sync.filetransfer")
     // A send waits for the remote ACK. Receiving must remain independent so
     // two Macs sending at the same time can still finish each other's files.
@@ -166,6 +178,11 @@ final class SyncManager: NSObject {
     // MARK: - Lifecycle
 
     func start() {
+        if ClipyProcessRole.isUIWorker {
+            UserDefaults.standard.synchronize()
+            UIWorkerClient.shared.sendOneWay(.syncStart)
+            return
+        }
         appLog("SyncManager v3 starting...")
         guard PreferencesManager.shared.isSyncEnabled || NotificationManager.shared.notificationSyncEnabled else { return }
         syncQueue.async { [weak self] in
@@ -185,7 +202,10 @@ final class SyncManager: NSObject {
                 defaults.set(1, forKey: "lanDefaultKeyVersion")
             }
             PendingSyncRepository.shared.cleanOld(ttl: Self.pendingQueueTTL)
-            DispatchQueue.main.async {
+            DispatchQueue.global(qos: .utility).async {
+                Self.sweepOrphanedTransferTempFiles()
+            }
+            DispatchQueue.main.async { [weak self] in
                 ScreenControlManager.shared.start()
                 ScreenControlManager.shared.onChange = { [weak self] in
                     self?.syncQueue.async { [weak self] in
@@ -208,6 +228,11 @@ final class SyncManager: NSObject {
     }
 
     func stop() {
+        if ClipyProcessRole.isUIWorker {
+            UserDefaults.standard.synchronize()
+            UIWorkerClient.shared.sendOneWay(.syncStop)
+            return
+        }
         appLog("SyncManager v3 stopping...")
         scanStateLock.lock(); serviceGeneration &+= 1; scanStateLock.unlock()
         syncQueue.async { [weak self] in
@@ -222,8 +247,7 @@ final class SyncManager: NSObject {
             self.pendingReconnects.removeAll(); self.reconnectBackoffs.removeAll()
             self.staleRetryState.removeAll()
             for id in Array(self.sessions.keys) { self.closeSession(peerId: id, scheduleReconnect: false, reason: "stop") }
-            for (fd, client) in self.acceptingClients { client.source.cancel(); Darwin.close(fd) }
-            self.acceptingClients.removeAll()
+            self.failAllFileAckWaiters()
             self.stopListening()
             self.peersLock.lock(); self.discoveredPeers.removeAll(); self.peersLock.unlock()
             self.notifyPeersChanged()
@@ -231,6 +255,11 @@ final class SyncManager: NSObject {
     }
 
     func restartService() {
+        if ClipyProcessRole.isUIWorker {
+            UserDefaults.standard.synchronize()
+            UIWorkerClient.shared.sendOneWay(.syncRestartService)
+            return
+        }
         stop()
         syncQueue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.start() }
     }
@@ -239,10 +268,14 @@ final class SyncManager: NSObject {
     ///   - pruneCache: drop unauthorized ghosts from disk (user refresh button).
     ///   - scanFullSubnet: dial entire /24 (only user refresh).
     func refreshDiscovery(pruneCache: Bool = true, scanFullSubnet: Bool = true) {
-        guard PreferencesManager.shared.isSyncEnabled, !isRefreshingDiscovery else { return }
-        isRefreshingDiscovery = true
+        if ClipyProcessRole.isUIWorker {
+            UIWorkerClient.shared.sendOneWay(.syncRefreshDiscovery(pruneCache: pruneCache, scanFullSubnet: scanFullSubnet))
+            return
+        }
+        guard PreferencesManager.shared.isSyncEnabled else { return }
         syncQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isRefreshingDiscovery else { return }
+            self.isRefreshingDiscovery = true
             self.probeNetworkSessions(trigger: "refreshDiscovery")
             self.relayClient?.refreshPeers()
             let liveSessions = self.sessions
@@ -272,6 +305,10 @@ final class SyncManager: NSObject {
     }
 
     func triggerCrossBandDiscovery() {
+        if ClipyProcessRole.isUIWorker {
+            UIWorkerClient.shared.sendOneWay(.syncTriggerCrossBandDiscovery)
+            return
+        }
         guard PreferencesManager.shared.isSyncEnabled else { return }
         scheduleDiscovery(immediate: false, scanFullSubnet: false)
     }
@@ -341,6 +378,10 @@ final class SyncManager: NSObject {
     }
 
     func broadcastNotificationMessage(type: String, content: String, hash: String) {
+        if ClipyProcessRole.isUIWorker {
+            UIWorkerClient.shared.sendOneWay(.syncBroadcastNotification(type: type, content: content, hash: hash))
+            return
+        }
         let mapped = mapNotificationType(type)
         guard mapped != nil || type.hasPrefix("notif.") else { appLog("Unknown notification type: \(type)", level: .warning); return }
         guard let payload = encrypt(content) else { return }
@@ -357,6 +398,10 @@ final class SyncManager: NSObject {
     }
 
     func sendTextToPeer(_ content: String, hash: String, peerId targetId: String, completion: ((Bool) -> Void)? = nil) {
+        if ClipyProcessRole.isUIWorker {
+            workerSendText(content, hash: hash, peerId: targetId, completion: completion)
+            return
+        }
         appLog("direct send requested peer=\(targetId.prefix(8)) chars=\(content.count)")
         guard PreferencesManager.shared.isSyncEnabled, let payload = encrypt(content) else { appLog("direct send rejected: sync disabled or encryption failed", level: .warning); completion?(false); return }
         // Device-list send: history.direct bypasses mutual authorization on both ends.
@@ -456,7 +501,9 @@ final class SyncManager: NSObject {
         case SyncType.fileAck:
             handleFileAck(env, from: remotePeerId)
         case SyncType.hello, SyncType.welcome:
-            if let name = env.name, let port = env.port { recordPeer(peerId: env.peerId, name: name, host: host, port: UInt16(port)) }
+            if let name = env.name, let rawPort = env.port, let validPort = UInt16(exactly: rawPort) {
+                recordPeer(peerId: remotePeerId, name: String(name.prefix(128)), host: host, port: validPort)
+            }
         default: break
         }
     }

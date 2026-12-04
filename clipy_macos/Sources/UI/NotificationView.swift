@@ -100,6 +100,8 @@ final class NotificationViewModel: ObservableObject {
 
     func onAppear() {
         isActive = true
+        bannerKeywordsText = manager.bannerKeywords.joined(separator: ", ")
+        blockedKeywordsText = manager.blockedKeywords.joined(separator: ", ")
         reload()
         refreshAuthorization()
     }
@@ -123,6 +125,7 @@ final class NotificationViewModel: ObservableObject {
         selectedPackage = nil
         searchText = ""
         bannerKeywordsText = ""
+        blockedKeywordsText = ""
         loadedCount = 0
         hasMore = false
         isLoadingMore = false
@@ -441,9 +444,7 @@ final class NotificationViewModel: ObservableObject {
         let firstIndex = filteredEntries.firstIndex { removedIDs.contains($0.id) } ?? 0
         let neighbour = filteredEntries[(lastIndex + 1)...].first { !removedIDs.contains($0.id) }
             ?? filteredEntries[..<firstIndex].last
-        for entry in removed {
-            manager.removeNotification(entry.id)
-        }
+        manager.removeNotifications(removed.map(\.id))
         entries.removeAll { removedIDs.contains($0.id) }
         filteredEntries.removeAll { removedIDs.contains($0.id) }
         selectedIDs = neighbour.map { [$0.id] } ?? []

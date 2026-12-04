@@ -3,7 +3,7 @@ import Foundation
 extension SyncManager {
     func sendScreenState(to id: String) {
         guard let session = sessions[id] else { return }
-        let fd = session.fd
+        let inboundID = session.inboundID
         let challenge = UUID().uuidString
         sessions[id]?.screenAuthorization = ScreenControlChallenge(token: challenge)
         DispatchQueue.main.async {
@@ -13,7 +13,7 @@ extension SyncManager {
                                          "challenge": challenge]
             guard let bytes = try? JSONSerialization.data(withJSONObject: payload), let text = String(data: bytes, encoding: .utf8) else { return }
             self.syncQueue.async {
-                guard self.sessions[id]?.fd == fd, self.sessions[id]?.screenAuthorization?.token == challenge else { return }
+                guard self.sessions[id]?.inboundID == inboundID, self.sessions[id]?.screenAuthorization?.token == challenge else { return }
                 self.writeScreenMessage("screen.state", text: text, to: id)
             }
         }
@@ -31,16 +31,13 @@ extension SyncManager {
               authorization.consume(token: token, action: action) else { return }
         // Consume before dispatch: duplicates and captured commands cannot run twice.
         sessions[id]?.screenAuthorization = authorization
-        let fd = session.fd
-        let acceptedGeneration = serviceGeneration
+        let inboundID = session.inboundID
+        let acceptedGeneration = currentGeneration
         DispatchQueue.main.async {
-            self.scanStateLock.lock()
-            let current = self.serviceGeneration == acceptedGeneration
-            self.scanStateLock.unlock()
-            guard current else { return }
+            guard self.currentGeneration == acceptedGeneration else { return }
             ScreenControlManager.shared.perform(action) { result in
                 self.syncQueue.async {
-                    guard self.sessions[id]?.fd == fd else { return }
+                    guard self.sessions[id]?.inboundID == inboundID else { return }
                     let receipt = ["status": result, "challenge": authorization.token]
                     if let bytes = try? JSONSerialization.data(withJSONObject: receipt), let text = String(data: bytes, encoding: .utf8) {
                         self.writeScreenMessage("screen.result", text: text, to: id, request: env.msgId)

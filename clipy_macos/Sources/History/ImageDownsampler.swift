@@ -18,9 +18,22 @@ enum ImageDownsampler {
     }
 
     static func thumbnail(atFileURL url: URL, maxPixelSize: Int) -> NSImage? {
-        guard maxPixelSize > 0,
-              let data = try? Data(contentsOf: url) else { return nil }
-        return thumbnail(from: data, maxPixelSize: maxPixelSize)
+        guard maxPixelSize > 0, let cgImage = cgImage(atFileURL: url, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+
+    static func cgImage(atFileURL url: URL, maxPixelSize: Int) -> CGImage? {
+        guard maxPixelSize > 0 else { return nil }
+        return autoreleasepool {
+            if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let thumbnail = createThumbnail(from: source, maxPixelSize: maxPixelSize) {
+                return thumbnail
+            }
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return createThumbnail(from: data, maxPixelSize: maxPixelSize)
+        }
     }
 
     /// Prefers a URL-backed image source so ImageIO can map the file and decode

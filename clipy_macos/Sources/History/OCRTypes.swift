@@ -1,8 +1,8 @@
 import Foundation
 import CoreGraphics
 
-/// Wire values only: no Vision objects (and therefore no model ownership) escape the worker.
-enum OCRRequestKind: String, Codable { case text, textAndQR, faces, people }
+/// Wire values only: no Vision/PDFKit/TextKit objects escape the worker.
+enum OCRRequestKind: String, Codable { case text, textAndQR, faces, people, pdfText, rtfText }
 
 struct OCRTextObservation: Codable, Equatable {
     let text: String

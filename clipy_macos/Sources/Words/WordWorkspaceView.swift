@@ -6,6 +6,10 @@ enum WordGlobalHotKeyManager {
 
     @discardableResult
     static func register() -> Bool {
+        if ClipyProcessRole.isUIWorker {
+            UserDefaults.standard.synchronize()
+            return UIWorkerClient.shared.requestSync(.reloadGlobalHotKeys)?.ok ?? true
+        }
         let prefs = PreferencesManager.shared
         guard prefs.isWordShortcutEnabled, let combo = prefs.wordLookupShortcut else {
             HotKeyManager.shared.unregister(id: hotKeyID)
@@ -13,8 +17,12 @@ enum WordGlobalHotKeyManager {
         }
         return HotKeyManager.shared.register(keyCode: combo.keyCode, modifiers: combo.modifierFlags, id: hotKeyID) {
             DispatchQueue.main.async {
-                AppWindowPresentation.activateApplication()
-                MainWindow.shared.showTools(.lookup)
+                if ClipyProcessRole.isResidentHost {
+                    UIWorkerHost.shared.showMainWindow(section: MainWindowSection.tools.rawValue, toolsPage: "lookup")
+                } else {
+                    AppWindowPresentation.activateApplication()
+                    MainWindow.shared.showTools(.lookup)
+                }
             }
         }
     }

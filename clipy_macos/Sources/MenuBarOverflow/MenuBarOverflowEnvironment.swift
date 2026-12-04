@@ -22,7 +22,7 @@ struct MenuBarOverflowEnvironment {
                   let bars = geometries()
                   guard let geometry = bars.first else { return nil }
                   let apps = NSWorkspace.shared.runningApplications.compactMap { app -> MenuBarOverflowApplication? in
-                      guard app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                      guard !ClipyProcessRole.isOwnProcess(app.processIdentifier),
                             !app.isTerminated, let launched = MenuBarOverflowProcessIdentity.launchDate(for: app.processIdentifier) else { return nil }
                       return .init(pid: app.processIdentifier, launchDate: launched,
                                    name: app.localizedName ?? app.bundleIdentifier ?? "Application",

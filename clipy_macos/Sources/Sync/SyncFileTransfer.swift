@@ -20,6 +20,10 @@ extension SyncManager {
     /// Pipelined chunk writes: this many frames may sit in flight before the
     /// sender pauses and waits. 2 × ~1.4 MiB ≈ 2.8 MiB burst memory.
     static let fileMaxInflightChunks = 2
+    /// Bounds concurrent unauthenticated inbound transfers so LAN peers cannot exhaust RLIMIT_NOFILE or disk.
+    static let maxIncomingFilesPerPeer = 4
+    static let maxIncomingFilesGlobal = 8
+    static let maxIncomingAggregateBytes = 2 * 1024 * 1024 * 1024
 
     private struct FileMeta: Decodable {
         let fileId: String
@@ -35,6 +39,10 @@ extension SyncManager {
     // MARK: - Sending
 
     func sendFileToPeer(at url: URL, peerId targetId: String, completion: ((Bool, Error?) -> Void)? = nil) {
+        if ClipyProcessRole.isUIWorker {
+            workerSendFile(at: url, peerId: targetId, completion: completion)
+            return
+        }
         guard PreferencesManager.shared.isSyncEnabled else { completion?(false, nil); return }
         fileTransferQueue.async { [weak self] in
             guard let self else { DispatchQueue.main.async { completion?(false, nil) }; return }
@@ -93,11 +101,12 @@ extension SyncManager {
 
         // Register the ack waiter before the first frame goes out — the peer
         // may reject immediately after reading file.meta.
+        let waiterKey = IncomingFileKey(peerId: targetId, fileId: fileId)
         let semaphore = DispatchSemaphore(value: 0)
         let resultLock = NSLock()
         var ackResult: Bool?
         syncQueue.sync {
-            fileAckWaiters[fileId] = { ok in
+            fileAckWaiters[waiterKey] = { ok in
                 resultLock.lock(); ackResult = ok; resultLock.unlock()
                 semaphore.signal()
             }
@@ -105,7 +114,7 @@ extension SyncManager {
 
         func fail(_ reason: String) -> Bool {
             appLog("sendFile \(fileName): \(reason)", level: .warning)
-            syncQueue.sync { _ = fileAckWaiters.removeValue(forKey: fileId) }
+            syncQueue.sync { _ = fileAckWaiters.removeValue(forKey: waiterKey) }
             return false
         }
 
@@ -141,11 +150,10 @@ extension SyncManager {
 
         // Pipelined writes: dispatch frames to syncQueue and keep reading +
         // encrypting the next chunk while the previous one drains. Bounded by
-        // a semaphore so memory stays capped; a failure flag aborts early.
+        // a semaphore so memory stays capped; DispatchGroup awaits drain cleanly.
         let inflight = DispatchSemaphore(value: Self.fileMaxInflightChunks)
-        let drain = DispatchSemaphore(value: 0)
+        let inFlightGroup = DispatchGroup()
         let flightLock = NSLock()
-        var inFlightCount = 0
         var writeFailed = false
 
         func checkWriteFailed() -> Bool {
@@ -155,34 +163,36 @@ extension SyncManager {
 
         func dispatchFrame(_ frame: Data) {
             inflight.wait()
-            flightLock.lock(); inFlightCount += 1; flightLock.unlock()
+            inFlightGroup.enter()
             syncQueue.async { [weak self] in
                 guard let self else {
-                    flightLock.lock(); writeFailed = true; inFlightCount -= 1; flightLock.unlock()
-                    inflight.signal(); drain.signal()
+                    flightLock.lock(); writeFailed = true; flightLock.unlock()
+                    inflight.signal(); inFlightGroup.leave()
                     return
                 }
                 self.enqueueFileFrame(frame, writer: writer) { ok in
-                    flightLock.lock()
-                    inFlightCount -= 1
-                    let nowEmpty = inFlightCount == 0
-                    if !ok { writeFailed = true }
-                    flightLock.unlock()
+                    if !ok {
+                        flightLock.lock(); writeFailed = true; flightLock.unlock()
+                    }
                     inflight.signal()
-                    if nowEmpty { drain.signal() }
+                    inFlightGroup.leave()
                 }
             }
         }
 
         var index: UInt32 = 0
+        var truncatedSource = false
         while Int(index) < chunkCount {
             // Peer rejected mid-stream or a write already failed → stop.
             if checkWriteFailed() { return fail("chunk write failed") }
-            if !syncQueue.sync(execute: { fileAckWaiters[fileId] != nil }) {
+            if !syncQueue.sync(execute: { fileAckWaiters[waiterKey] != nil }) {
                 resultLock.lock(); let rejected = ackResult == false; resultLock.unlock()
                 if rejected { return fail("rejected by peer") }
             }
-            guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
+            guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else {
+                truncatedSource = true
+                break
+            }
             var plain = Data(count: 4)
             plain.reserveCapacity(4 + chunk.count)
             plain.withUnsafeMutableBytes { $0.storeBytes(of: index.bigEndian, as: UInt32.self) }
@@ -199,14 +209,8 @@ extension SyncManager {
         }
 
         // Wait until every dispatched frame has actually hit the socket.
-        while true {
-            flightLock.lock()
-            let remaining = inFlightCount
-            let failed = writeFailed
-            flightLock.unlock()
-            if remaining == 0 || failed { break }
-            _ = drain.wait(timeout: .now() + .seconds(30))
-        }
+        _ = inFlightGroup.wait(timeout: .now() + .seconds(30))
+        if truncatedSource || Int(index) != chunkCount { return fail("source file changed during read") }
         if checkWriteFailed() { return fail("chunk write failed") }
 
         let timeout = max(45, length / (200 * 1024))
@@ -216,7 +220,7 @@ extension SyncManager {
         resultLock.lock(); let ok = ackResult == true; resultLock.unlock()
         if ok { appLog("sendFile: \(fileName) (\(length) bytes) delivered to \(targetId.prefix(8))") }
         else { appLog("sendFile: \(fileName) rejected by \(targetId.prefix(8))", level: .warning) }
-        syncQueue.sync { _ = fileAckWaiters.removeValue(forKey: fileId) }
+        syncQueue.sync { _ = fileAckWaiters.removeValue(forKey: waiterKey) }
         return ok
     }
 
@@ -294,8 +298,20 @@ extension SyncManager {
             return
         }
 
-        // A duplicate meta for the same fileId restarts the transfer.
-        discardIncomingFile(fileId: meta.fileId)
+        let key = IncomingFileKey(peerId: peerId, fileId: meta.fileId)
+        // A duplicate meta for the same (peerId, fileId) restarts the transfer.
+        discardIncomingFile(key: key)
+
+        let peerCount = incomingFiles.keys.filter { $0.peerId == peerId }.count
+        let aggregateBytes = incomingFiles.values.reduce(0) { $0 + $1.fileSize }
+        if peerCount >= Self.maxIncomingFilesPerPeer
+            || incomingFiles.count >= Self.maxIncomingFilesGlobal
+            || aggregateBytes + meta.size > Self.maxIncomingAggregateBytes {
+            appLog("file.meta rejected (transfer cap reached) from \(peerId.prefix(8))", level: .warning)
+            sendFileAck(to: peerId, fileId: meta.fileId, ok: false, error: "busy")
+            return
+        }
+
         // Never interpolate the remote fileId into a local filesystem path.
         let partURL = incomingFileDirectory().appendingPathComponent(".incoming-\(UUID().uuidString).part")
         FileManager.default.createFile(atPath: partURL.path, contents: nil)
@@ -317,22 +333,24 @@ extension SyncManager {
             try handle.seekToEnd()
             state.handle = handle
         } catch {
+            try? FileManager.default.removeItem(at: partURL)
             appLog("file.meta part file unavailable: \(error)", level: .error)
             sendFileAck(to: peerId, fileId: meta.fileId, ok: false, error: "ioError")
             return
         }
-        incomingFiles[meta.fileId] = state
-        armIncomingIdleTimer(fileId: meta.fileId)
+        incomingFiles[key] = state
+        armIncomingIdleTimer(key: key)
         appLog("file.meta from \(peerId.prefix(8)): \(meta.name) (\(meta.size) bytes, \(meta.chunks) chunks)")
         // Zero-byte files carry no chunks; finish immediately.
         if meta.chunks == 0 {
-            completeChunkedFile(fileId: meta.fileId)
+            completeChunkedFile(key: key)
         }
     }
 
     func handleFileChunk(_ env: SyncEnvelope, from peerId: String) {
         // Chunks carry msgId = fileId.
-        guard var state = incomingFiles[env.msgId], state.peerId == peerId,
+        let key = IncomingFileKey(peerId: peerId, fileId: env.msgId)
+        guard var state = incomingFiles[key],
               let payload = env.payload, let plain = decryptToBytes(payload), plain.count > 4
         else { return }
         let index = Int(plain.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) })
@@ -340,34 +358,31 @@ extension SyncManager {
         let data = plain.dropFirst(4)
         guard index == state.received.count,
               data.count == min(state.chunkSize, state.fileSize - index * state.chunkSize) else {
-            discardIncomingFile(fileId: state.fileId)
+            discardIncomingFile(key: key)
             sendFileAck(to: peerId, fileId: state.fileId, ok: false, error: "invalidChunk")
             return
         }
         do {
             guard let handle = state.handle else { return }
-            // Sequential appends: the handle already sits at EOF (seekToEnd at
-            // meta) and TCP delivers chunks in order; a restart always begins
-            // with a fresh fileId (fresh part file).
             try handle.write(contentsOf: data)
         } catch {
             appLog("file.chunk write failed: \(error)", level: .error)
-            discardIncomingFile(fileId: state.fileId)
+            discardIncomingFile(key: key)
             sendFileAck(to: peerId, fileId: state.fileId, ok: false, error: "ioError")
             return
         }
         state.received.insert(index)
-        incomingFiles[env.msgId] = state
-        armIncomingIdleTimer(fileId: state.fileId)
+        incomingFiles[key] = state
+        armIncomingIdleTimer(key: key)
         if state.received.count >= state.chunkCount {
-            completeChunkedFile(fileId: env.msgId)
+            completeChunkedFile(key: key)
         }
     }
 
     /// Pull the finished state out of the map (closing the part-file handle)
     /// and hand the heavy verification tail to the separate receive queue.
-    private func completeChunkedFile(fileId: String) {
-        guard var state = incomingFiles.removeValue(forKey: fileId) else { return }
+    private func completeChunkedFile(key: IncomingFileKey) {
+        guard var state = incomingFiles.removeValue(forKey: key) else { return }
         state.idleWork?.cancel()
         let handle = state.handle
         state.handle = nil
@@ -384,7 +399,7 @@ extension SyncManager {
               let fileId = json["fileId"] as? String
         else { return }
         let ok = json["ok"] as? Bool ?? false
-        fileAckWaiters.removeValue(forKey: fileId)?(ok)
+        fileAckWaiters.removeValue(forKey: IncomingFileKey(peerId: peerId, fileId: fileId))?(ok)
     }
 
     /// Heavy tail of the receive path: hash verification, move into
@@ -441,30 +456,59 @@ extension SyncManager {
         guard let data = encodeFrame(env), let fd = sessions[peerId]?.fd, sendSessionFrame(fd, data) else { return }
     }
 
-    private func armIncomingIdleTimer(fileId: String) {
-        incomingFiles[fileId]?.idleWork?.cancel()
+    private func armIncomingIdleTimer(key: IncomingFileKey) {
+        incomingFiles[key]?.idleWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let entry = self.incomingFiles.removeValue(forKey: fileId) else { return }
+            guard let self, let entry = self.incomingFiles.removeValue(forKey: key) else { return }
             appLog("Incoming file \(entry.fileName) timed out; discarded", level: .warning)
             if let handle = entry.handle { try? handle.close() }
             try? FileManager.default.removeItem(at: entry.partURL)
+            self.sendFileAck(to: entry.peerId, fileId: entry.fileId, ok: false, error: "timeout")
         }
-        incomingFiles[fileId]?.idleWork = work
+        incomingFiles[key]?.idleWork = work
         syncQueue.asyncAfter(deadline: .now() + Self.fileIncomingIdleTimeout, execute: work)
     }
 
     /// Drop an incoming transfer (state + part file). Session close and
     /// duplicate meta both funnel through here.
-    func discardIncomingFile(fileId: String) {
-        guard let state = incomingFiles.removeValue(forKey: fileId) else { return }
+    func discardIncomingFile(key: IncomingFileKey) {
+        guard let state = incomingFiles.removeValue(forKey: key) else { return }
         state.idleWork?.cancel()
         if let handle = state.handle { try? handle.close() }
         try? FileManager.default.removeItem(at: state.partURL)
     }
 
     func discardIncomingFiles(from peerId: String) {
-        for state in incomingFiles.values where state.peerId == peerId {
-            discardIncomingFile(fileId: state.fileId)
+        for key in incomingFiles.keys where key.peerId == peerId {
+            discardIncomingFile(key: key)
+        }
+    }
+
+    func failFileAckWaiters(for peerId: String) {
+        let matching = fileAckWaiters.keys.filter { $0.peerId == peerId }
+        for key in matching {
+            fileAckWaiters.removeValue(forKey: key)?(false)
+        }
+    }
+
+    func failAllFileAckWaiters() {
+        let all = fileAckWaiters
+        fileAckWaiters.removeAll()
+        for (_, waiter) in all {
+            waiter(false)
+        }
+    }
+
+    /// Removes orphaned `.incoming-*.part` and `.folder-*` temp artifacts left by crashes.
+    static func sweepOrphanedTransferTempFiles() {
+        let dir = fileReceiveDirectory()
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        for item in items {
+            let name = item.lastPathComponent
+            if (name.hasPrefix(".incoming-") && name.hasSuffix(".part")) || name.hasPrefix(".folder-") {
+                try? fm.removeItem(at: item)
+            }
         }
     }
 

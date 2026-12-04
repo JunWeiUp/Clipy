@@ -24,6 +24,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     let model = MenuBarPanelModel()
     private var panel: MenuBarControlPanel?
     private weak var anchor: NSStatusBarButton?
+    private var anchorRect: CGRect?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var localMonitor: Any?
     private var globalMonitor: Any?
@@ -100,16 +101,27 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     }
     func toggle(from button: NSStatusBarButton) { isVisible ? dismiss() : show(from: button) }
     func show(from button: NSStatusBarButton) {
+        guard let buttonWindow = button.window else { return }
+        anchor = button
+        let rect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let screen = buttonWindow.screen ?? NSScreen.main
+        show(anchorRect: rect, preferredScreen: screen, previousAppPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+    }
+    func show(anchorRect rect: CGRect, preferredScreen: NSScreen? = nil, previousAppPID: pid_t?) {
         if isVisible {
             if let panel { AppWindowPresentation.bringNonActivatingPanelToFront(panel) }
             return
         }
-        guard let buttonWindow = button.window else { return }
         generation &+= 1
-        previousApp = NSWorkspace.shared.frontmostApplication
-        anchor = button
-        let rect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
-        let screen = buttonWindow.screen ?? NSScreen.main
+        if let previousAppPID, previousAppPID != ProcessInfo.processInfo.processIdentifier {
+            previousApp = NSRunningApplication(processIdentifier: previousAppPID)
+        } else {
+            previousApp = NSWorkspace.shared.frontmostApplication
+        }
+        anchorRect = rect
+        let screen = preferredScreen
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(rect) || $0.frame.contains(CGPoint(x: rect.midX, y: rect.minY)) })
+            ?? NSScreen.main
         guard let screen else { return }
         let frame = MenuBarPanelPolicy.frame(anchor: rect, visible: screen.visibleFrame,
                                             preferred: MenuBarPanelPolicy.preferredSize(page: .home, tab: .clipboard))
@@ -140,10 +152,20 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.resizePending = false
-            guard self.isVisible, let button = self.anchor, let buttonWindow = button.window,
-                  let screen = buttonWindow.screen ?? NSScreen.main, let panel = self.panel else { return }
-            let anchor = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
-            let frame = MenuBarPanelPolicy.frame(anchor: anchor, visible: screen.visibleFrame,
+            guard self.isVisible, let panel = self.panel else { return }
+            let resolvedAnchor: CGRect
+            let resolvedScreen: NSScreen?
+            if let button = self.anchor, let buttonWindow = button.window {
+                resolvedAnchor = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+                resolvedScreen = buttonWindow.screen ?? NSScreen.main
+            } else if let rect = self.anchorRect {
+                resolvedAnchor = rect
+                resolvedScreen = NSScreen.screens.first(where: { $0.frame.intersects(rect) || $0.frame.contains(CGPoint(x: rect.midX, y: rect.minY)) }) ?? NSScreen.main
+            } else {
+                return
+            }
+            guard let screen = resolvedScreen else { return }
+            let frame = MenuBarPanelPolicy.frame(anchor: resolvedAnchor, visible: screen.visibleFrame,
                                                 preferred: MenuBarPanelPolicy.preferredSize(page: self.model.page, tab: self.model.tab,
                                                                                             deviceCount: self.model.devices.count))
             if panel.frame != frame { panel.setFrame(frame, display: true) }
@@ -258,8 +280,16 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
         }
     }
     private func installInputMonitors() {
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor); self.globalMonitor = nil }
+        if let localMonitor { NSEvent.removeMonitor(localMonitor); self.localMonitor = nil }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self, !self.model.pinned, self.panel?.menuDepth == 0 else { return }
+            // When hosted in the UI worker process, clicking the Resident Host's status button
+            // arrives as a global mouseDown; ignore it so mouseUp cleanly toggles via IPC.
+            if self.anchor == nil, let anchorRect = self.anchorRect,
+               anchorRect.insetBy(dx: -4, dy: -4).contains(NSEvent.mouseLocation) {
+                return
+            }
             self.dismiss()
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
@@ -347,7 +377,9 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
             return
         }
         let front = NSWorkspace.shared.frontmostApplication
-        let target = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? previousApp : front
+        let isSelf = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+            || (front?.bundleIdentifier != nil && front?.bundleIdentifier == Bundle.main.bundleIdentifier)
+        let target = isSelf ? previousApp : front
         let targetPID = target?.processIdentifier
         let version = NSPasteboard.general.changeCount
         let supportsPaste: Bool

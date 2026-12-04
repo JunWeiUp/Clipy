@@ -4,32 +4,58 @@ import Darwin
 class LogManager: ObservableObject {
     static let shared = LogManager()
 
-    private static let timestampFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss.SSS"
-        return formatter
-    }()
+    /// Zero-ICU timestamp formatting using POSIX `localtime_r` so Resident Host
+    /// never pulls in Foundation/ICU DateFormatter locale tables (~500 KB).
+    private static func localComponents(for date: Date) -> (year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, ms: Int) {
+        let interval = date.timeIntervalSince1970
+        let whole = floor(interval)
+        let ms = max(0, min(999, Int(((interval - whole) * 1000.0).rounded(.down))))
+        var t = time_t(whole)
+        var tmVal = tm()
+        localtime_r(&t, &tmVal)
+        return (
+            Int(tmVal.tm_year) + 1900,
+            Int(tmVal.tm_mon) + 1,
+            Int(tmVal.tm_mday),
+            Int(tmVal.tm_hour),
+            Int(tmVal.tm_min),
+            Int(tmVal.tm_sec),
+            ms
+        )
+    }
 
-    private static let fileTimestampFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-        return formatter
-    }()
+    static func formatShortTime(_ date: Date) -> String {
+        let c = localComponents(for: date)
+        return String(format: "%02d:%02d:%02d.%03d", c.hour, c.minute, c.second, c.ms)
+    }
 
-    private static let dayFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
+    static func formatFileTimestamp(_ date: Date) -> String {
+        let c = localComponents(for: date)
+        return String(format: "%04d-%02d-%02d %02d:%02d:%02d.%03d", c.year, c.month, c.day, c.hour, c.minute, c.second, c.ms)
+    }
 
-    struct LogEntry: Identifiable {
-        let id = UUID()
+    static func formatDay(_ date: Date) -> String {
+        let c = localComponents(for: date)
+        return String(format: "%04d-%02d-%02d", c.year, c.month, c.day)
+    }
+
+    struct LogEntry: Identifiable, Equatable {
+        let id: String
         let timestamp: Date
         let message: String
         let level: LogLevel
+        let preformattedTime: String?
+
+        init(id: String = UUID().uuidString, timestamp: Date, message: String, level: LogLevel, preformattedTime: String? = nil) {
+            self.id = id
+            self.timestamp = timestamp
+            self.message = message
+            self.level = level
+            self.preformattedTime = preformattedTime
+        }
 
         var formattedTimestamp: String {
-            LogManager.timestampFormatter.string(from: timestamp)
+            preformattedTime ?? LogManager.formatShortTime(timestamp)
         }
     }
 
@@ -51,9 +77,11 @@ class LogManager: ObservableObject {
     private var pendingEntries: [LogEntry] = []
     private var flushScheduled = false
 
-    /// Kept open across the session so appending never re-opens the file per line.
-    private var fileHandle: FileHandle?
     private var fileHandleDay: String?
+    private var clearedFileDay: String?
+    private var clearedFileOffset: UInt64 = 0
+    private var lastLoadedFileDay: String?
+    private var lastLoadedFileSize: UInt64 = 0
 
     static let retentionDays = 7
 
@@ -65,7 +93,7 @@ class LogManager: ObservableObject {
     }
 
     static var currentLogFile: URL {
-        logDirectory.appendingPathComponent("ClipyClone-\(dayFormatter.string(from: Date())).log")
+        logDirectory.appendingPathComponent("ClipyClone-\(formatDay(Date())).log")
     }
 
     private init() {}
@@ -101,17 +129,28 @@ class LogManager: ObservableObject {
         }
     }
 
+    /// Synchronously drains buffered entries to disk (used before clean UI worker exit).
+    func flushSynchronously() {
+        let pending = bufferQueue.sync { () -> [LogEntry] in
+            let entries = pendingEntries
+            pendingEntries = []
+            flushScheduled = false
+            return entries
+        }
+        guard !pending.isEmpty else { return }
+        writeToFile(pending.map(Self.fileLine).joined(), sync: false)
+    }
+
     /// Synchronous, buffer-bypassing write for the moments before the process dies.
     func logFatalSynchronously(_ message: String) {
-        let line = "[\(Self.fileTimestampFormatter.string(from: Date()))] [FATAL] \(message)\n"
+        let line = "[\(Self.formatFileTimestamp(Date()))] [FATAL] \(message)\n"
         let pending = bufferQueue.sync { () -> [LogEntry] in
             let entries = pendingEntries
             pendingEntries = []
             return entries
         }
-        writeToFile(pending.map(Self.fileLine).joined())
-        writeToFile(line)
-        try? fileHandle?.synchronize()
+        writeToFile(pending.map(Self.fileLine).joined(), sync: true)
+        writeToFile(line, sync: true)
     }
 
     private func flushPending() {
@@ -121,6 +160,9 @@ class LogManager: ObservableObject {
         guard !entries.isEmpty else { return }
 
         writeToFile(entries.map(Self.fileLine).joined())
+
+        // Resident Host has no LogWindow: skip retaining an in-memory log ring.
+        guard !ClipyProcessRole.isResidentHost else { return }
 
         DispatchQueue.main.async {
             // Newest first, mirroring the previous insert(at: 0) behaviour.
@@ -132,41 +174,128 @@ class LogManager: ObservableObject {
     }
 
     private static func fileLine(_ entry: LogEntry) -> String {
-        "[\(fileTimestampFormatter.string(from: entry.timestamp))] [\(entry.level.rawValue)] \(entry.message)\n"
+        "[\(formatFileTimestamp(entry.timestamp))] [\(entry.level.rawValue)] \(entry.message)\n"
     }
 
     // MARK: - File output
 
-    private func writeToFile(_ text: String) {
+    private func writeToFile(_ text: String, sync: Bool = false) {
         guard !text.isEmpty, let data = text.data(using: .utf8) else { return }
-        guard let handle = currentHandle() else { return }
-        do {
-            try handle.seekToEnd()
-            try handle.write(contentsOf: data)
-        } catch {
-            fileHandle = nil
-            fileHandleDay = nil
+        let day = Self.formatDay(Date())
+        let directory = Self.logDirectory
+        if fileHandleDay != day {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            fileHandleDay = day
         }
+        let path = directory.appendingPathComponent("ClipyClone-\(day).log").path
+        // Atomic O_APPEND lets Resident Host and UI Worker share one daily log safely.
+        let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, mode_t(0o644))
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < data.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
+                if n > 0 { offset += n }
+                else if n == -1 && errno == EINTR { continue }
+                else { break }
+            }
+        }
+        if sync { _ = fsync(fd) }
     }
 
-    private func currentHandle() -> FileHandle? {
-        let day = Self.dayFormatter.string(from: Date())
-        if let handle = fileHandle, fileHandleDay == day {
-            return handle
+    /// Parses a UTF-8 log tail safely even if `baseOffset > 0` landed in the middle
+    /// of a multi-byte character, assigning deterministic line IDs so SwiftUI lists
+    /// keep scroll position and text selection stable across refreshes.
+    static func parseLogTail(
+        data: Data,
+        baseOffset: UInt64,
+        limit: Int = 200
+    ) -> [LogEntry] {
+        guard !data.isEmpty, limit > 0 else { return [] }
+        // Split at raw newline bytes (0x0A never occurs inside a multi-byte UTF-8 sequence).
+        var sliceStart = 0
+        if baseOffset > 0 {
+            if let firstNewline = data.firstIndex(of: 0x0A) {
+                sliceStart = firstNewline + 1
+            } else {
+                return []
+            }
         }
-
-        try? fileHandle?.close()
-        fileHandle = nil
-
-        let directory = Self.logDirectory
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent("ClipyClone-\(day).log")
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
+        guard sliceStart < data.count else { return [] }
+        var lineRanges: [(start: Int, end: Int)] = []
+        var cursor = sliceStart
+        while cursor < data.count {
+            let end = data[cursor...].firstIndex(of: 0x0A) ?? data.count
+            if end > cursor {
+                lineRanges.append((cursor, end))
+            }
+            cursor = end + 1
         }
-        fileHandle = try? FileHandle(forWritingTo: url)
-        fileHandleDay = fileHandle == nil ? nil : day
-        return fileHandle
+        let selected = lineRanges.suffix(limit)
+        var parsed: [LogEntry] = []
+        parsed.reserveCapacity(selected.count)
+        let now = Date()
+        for range in selected.reversed() {
+            let lineData = data[range.start..<range.end]
+            let line = String(decoding: lineData, as: UTF8.self)
+            let lineId = "disk:\(baseOffset + UInt64(range.start))"
+            if line.hasPrefix("["), line.count > 26,
+               let closeTime = line.firstIndex(of: "]") {
+                let timePart = String(line[line.index(after: line.startIndex)..<closeTime])
+                let shortTime = timePart.split(separator: " ").last.map(String.init) ?? timePart
+                let afterTime = line[line.index(after: closeTime)...].drop(while: { $0 == " " })
+                if afterTime.hasPrefix("["), let closeLevel = afterTime.firstIndex(of: "]") {
+                    let levelStr = String(afterTime[afterTime.index(after: afterTime.startIndex)..<closeLevel])
+                    let level = LogLevel(rawValue: levelStr) ?? .info
+                    let message = String(afterTime[afterTime.index(after: closeLevel)...]).trimmingCharacters(in: .whitespaces)
+                    parsed.append(LogEntry(id: lineId, timestamp: now, message: message, level: level, preformattedTime: shortTime))
+                    continue
+                }
+            }
+            parsed.append(LogEntry(id: lineId, timestamp: now, message: line, level: .info, preformattedTime: ""))
+        }
+        return parsed
+    }
+
+    /// Loads the latest entries from today's log file so UI Worker's LogWindow
+    /// displays Resident Host + Worker logs without keeping a ring in Resident Host.
+    func loadRecentFromDisk(limit: Int = 200, force: Bool = false) {
+        bufferQueue.async {
+            let day = Self.formatDay(Date())
+            if self.clearedFileDay != day {
+                self.clearedFileDay = nil
+                self.clearedFileOffset = 0
+            }
+            let fileURL = Self.logDirectory.appendingPathComponent("ClipyClone-\(day).log")
+            guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return }
+            defer { try? handle.close() }
+            let fileSize = (try? handle.seekToEnd()) ?? 0
+            if !force && self.lastLoadedFileDay == day && self.lastLoadedFileSize == fileSize {
+                return
+            }
+            self.lastLoadedFileDay = day
+            self.lastLoadedFileSize = fileSize
+
+            let minOffset = self.clearedFileDay == day ? min(self.clearedFileOffset, fileSize) : 0
+            guard fileSize > minOffset else {
+                DispatchQueue.main.async {
+                    if !self.logs.isEmpty { self.logs.removeAll() }
+                }
+                return
+            }
+            let maxReadBytes: UInt64 = 128 * 1024
+            let startOffset = max(minOffset, fileSize > maxReadBytes ? fileSize - maxReadBytes : 0)
+            try? handle.seek(toOffset: startOffset)
+            guard let data = try? handle.readToEnd() else { return }
+            let parsed = Self.parseLogTail(data: data, baseOffset: startOffset, limit: limit)
+            DispatchQueue.main.async {
+                if self.logs != parsed {
+                    self.logs = parsed
+                }
+            }
+        }
     }
 
     private func pruneExpiredFiles() {
@@ -186,9 +315,18 @@ class LogManager: ObservableObject {
     }
 
     /// Clears the in-memory view only — files on disk are the crash record and stay put.
+    /// Records the current file end offset so `loadRecentFromDisk()` does not immediately
+    /// resurrect cleared lines on the next UI Worker refresh tick.
     func clear() {
         bufferQueue.async {
             self.pendingEntries.removeAll()
+            let day = Self.formatDay(Date())
+            let fileURL = Self.logDirectory.appendingPathComponent("ClipyClone-\(day).log")
+            let currentSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
+            self.clearedFileDay = day
+            self.clearedFileOffset = currentSize
+            self.lastLoadedFileDay = day
+            self.lastLoadedFileSize = currentSize
         }
         DispatchQueue.main.async {
             self.logs.removeAll()
@@ -298,14 +436,10 @@ enum CrashReporter {
         fsync(fd)
     }
 
-    /// Writes a Swift string literal as UTF-8 — string literals are static
-    /// storage, safe to reference from a signal handler.
+    /// Writes a StaticString literal directly from static rodata without heap allocation.
     @inline(__always)
-    private static func writeStr(_ fd: Int32, _ s: String) {
-        let bytes = Array(s.utf8)
-        bytes.withUnsafeBufferPointer { buf in
-            _ = write(fd, buf.baseAddress, buf.count)
-        }
+    private static func writeStr(_ fd: Int32, _ s: StaticString) {
+        _ = write(fd, s.utf8Start, s.utf8CodeUnitCount)
     }
 
     /// Writes a NUL-terminated C string buffer (e.g. ctime_r output).
@@ -319,27 +453,31 @@ enum CrashReporter {
         }
     }
 
-    /// Writes a non-negative Int32 in decimal — pure arithmetic, no allocation.
+    /// Writes a signed Int32 in decimal using stack storage only (zero heap allocation).
     @inline(__always)
     private static func writeInt32(_ fd: Int32, _ value: Int32) {
-        var v = value < 0 ? -value : value
-        var digits: [UInt8] = []
-        if v == 0 {
-            digits.append(48) // '0'
-        } else {
-            while v > 0 {
-                digits.append(UInt8(v % 10) + 48)
-                v /= 10
+        var stackBuf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                       UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) =
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        withUnsafeMutableBytes(of: &stackBuf) { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            var pos = 16
+            var v = value < 0 ? UInt32(bitPattern: 0 &- value) : UInt32(value)
+            if v == 0 {
+                pos -= 1
+                ptr[pos] = 48
+            } else {
+                while v > 0 && pos > 1 {
+                    pos -= 1
+                    ptr[pos] = UInt8(v % 10) + 48
+                    v /= 10
+                }
             }
-        }
-        if value < 0 { digits.append(45) } // '-'
-        // digits are little-endian (least significant first); reverse on write.
-        var i = digits.count - 1
-        var out: [UInt8] = []
-        out.reserveCapacity(digits.count)
-        while i >= 0 { out.append(digits[i]); i -= 1 }
-        out.withUnsafeBufferPointer { buf in
-            _ = write(fd, buf.baseAddress, buf.count)
+            if value < 0 && pos > 0 {
+                pos -= 1
+                ptr[pos] = 45
+            }
+            _ = write(fd, ptr.advanced(by: pos), 16 - pos)
         }
     }
 }

@@ -393,6 +393,7 @@ final class PinPanelController {
     static let shared = PinPanelController()
 
     private var panels: [UUID: PinPanel] = [:]
+    var hasVisiblePanels: Bool { panels.values.contains { $0.isVisible } }
 
     private init() {}
 

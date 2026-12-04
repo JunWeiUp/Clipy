@@ -25,16 +25,28 @@ final class AppDatabase {
         openDatabase()
         queue.sync {
             applyPragmas()
-            createAllSchemas()
-            migrateLegacyDatabaseFilesIfNeeded()
+            if !ClipyProcessRole.isUIWorker {
+                createAllSchemas()
+                migrateLegacyDatabaseFilesIfNeeded()
+            }
         }
     }
 
     // MARK: - Setup
 
     private func openDatabase() {
+        if ClipyProcessRole.isUIWorker, FileManager.default.fileExists(atPath: dbURL.path) {
+            let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+            if sqlite3_open_v2(dbURL.path, &db, flags, nil) == SQLITE_OK {
+                return
+            }
+            appLog("Failed to open app database read-only in UI worker: \(sqliteErrorMessage(db))", level: .warning)
+            if let handle = db { sqlite3_close(handle) }
+            db = nil
+        }
         if sqlite3_open(dbURL.path, &db) != SQLITE_OK {
             appLog("Failed to open app database: \(sqliteErrorMessage(db))", level: .error)
+            if let handle = db { sqlite3_close(handle) }
             db = nil
         }
     }
@@ -47,17 +59,23 @@ final class AppDatabase {
     /// to the db file (normal WAL artifacts).
     private func applyPragmas() {
         guard let db else { return }
-        let pragmas = [
-            "PRAGMA journal_mode=WAL;",       // readers don't block writers
-            "PRAGMA synchronous=NORMAL;",      // safe under WAL, fewer fsync
-            // 8MB is ample for the hot queries (50-row menu summaries, 100-row
-            // notification pages); a bigger cache just raised the resident
-            // footprint of this always-running agent. shrinkMemory() releases
-            // it again on the idle reclaim path.
-            "PRAGMA cache_size=-8000;",        // ~8MB page cache (negative = KB)
-            "PRAGMA mmap_size=268435456;",     // 256MB memory-mapped I/O
-            "PRAGMA temp_store=MEMORY;"        // temp tables/indexes in RAM
+        // Resident host stays near macOS's AppKit baseline (~12-15 MB): keep a tiny
+        // SQLite page cache and disable mmap/RAM temp tables so DB pages don't sit
+        // dirty in phys_footprint. busy_timeout=5000 MUST come first so WAL
+        // verification never fails with SQLITE_BUSY under concurrent spawns.
+        let cacheKB = ClipyProcessRole.isResidentHost ? -512 : -2000
+        var pragmas = [
+            "PRAGMA busy_timeout=5000;"        // multi-process WAL coordination first
         ]
+        if !ClipyProcessRole.isUIWorker {
+            pragmas.append("PRAGMA journal_mode=WAL;")       // readers don't block writers
+            pragmas.append("PRAGMA synchronous=NORMAL;")     // safe under WAL, fewer fsync
+        }
+        pragmas.append(contentsOf: [
+            "PRAGMA cache_size=\(cacheKB);",
+            "PRAGMA mmap_size=0;",
+            "PRAGMA temp_store=FILE;"
+        ])
         for sql in pragmas {
             sqliteExec(db, sql, context: "pragma \(sql)")
         }

@@ -21,6 +21,9 @@ final class ScreenshotSessionCoordinator {
     // MARK: - Singleton
 
     static let shared = ScreenshotSessionCoordinator()
+    /// Avoids lazily constructing `ScreenshotSessionCoordinator.shared` from
+    /// idle memory reclaim when no capture has run in this process.
+    static private(set) var hasSharedInstance = false
 
     // MARK: - State
 
@@ -42,6 +45,7 @@ final class ScreenshotSessionCoordinator {
     private var ocrResultController: OCRResultController?
 
     private init() {
+        Self.hasSharedInstance = true
         // NSScreen identity (ObjectIdentifier) changes when a display is
         // unplugged/reconfigured or after sleep. Pooled controllers keyed by a
         // dead screen would otherwise accumulate forever (a fullscreen panel +
@@ -69,9 +73,9 @@ final class ScreenshotSessionCoordinator {
     /// `nonisolated` so it can be called from `@objc` menu actions and Carbon
     /// hotkey callbacks that aren't statically main-actor-isolated; the work is
     /// hopped to the main actor inside.
-    nonisolated func startCapture(mode: Mode = .region, fromMenu: Bool = false) {
+    nonisolated func startCapture(mode: Mode = .region, fromMenu: Bool = false, previousAppPID: pid_t? = nil) {
         Task { @MainActor [weak self] in
-            self?.beginCapture(mode: mode, fromMenu: fromMenu)
+            self?.beginCapture(mode: mode, fromMenu: fromMenu, previousAppPID: previousAppPID)
         }
     }
 
@@ -89,7 +93,7 @@ final class ScreenshotSessionCoordinator {
         tearDownOverlays(refocusPreviousApp: true)
     }
 
-    private func beginCapture(mode: Mode, fromMenu: Bool) {
+    private func beginCapture(mode: Mode, fromMenu: Bool, previousAppPID: pid_t? = nil) {
         guard !isCapturing else { return }
         guard ScreenCapturePermissionManager.ensureAccess() else {
             appLog("Screenshot: screen capture permission not granted", level: .warning)
@@ -100,7 +104,11 @@ final class ScreenshotSessionCoordinator {
         let sessionID = captureSessionID
 
         // Remember the frontmost app so we can hand focus back when the overlay dismisses.
-        previousApp = NSWorkspace.shared.frontmostApplication
+        if let previousAppPID, previousAppPID != ProcessInfo.processInfo.processIdentifier {
+            previousApp = NSRunningApplication(processIdentifier: previousAppPID)
+        } else {
+            previousApp = NSWorkspace.shared.frontmostApplication
+        }
 
         // Re-arm the cross-screen stitched image.
         crossScreenImage = nil
@@ -125,17 +133,18 @@ final class ScreenshotSessionCoordinator {
         let context = ScreenCaptureManager.makeImmediateCaptureContext()
         Task.detached(priority: .userInitiated) { [weak self] in
             // macOS 14+ prefers SCK; fall back to synchronous CGWindowList.
-            var captures: [ScreenCapture] = []
+            let captured: [ScreenCapture]
             if #available(macOS 14.0, *) {
                 if let sck = await ScreenCaptureManager.captureAllScreensImmediatelySCK() {
-                    captures = sck
+                    captured = sck
                 } else {
-                    captures = ScreenCaptureManager.captureAllScreensImmediately(context: context)
+                    captured = ScreenCaptureManager.captureAllScreensImmediately(context: context)
                 }
             } else {
-                captures = ScreenCaptureManager.captureAllScreensImmediately(context: context)
+                captured = ScreenCaptureManager.captureAllScreensImmediately(context: context)
             }
-            await MainActor.run { self?.handleFullscreenCaptures(captures, sessionID: sessionID) }
+            let weakSelf = self
+            await MainActor.run { weakSelf?.handleFullscreenCaptures(captured, sessionID: sessionID) }
         }
     }
 
@@ -173,17 +182,18 @@ final class ScreenshotSessionCoordinator {
         let context = ScreenCaptureManager.makeImmediateCaptureContext()
 
         Task.detached(priority: .userInitiated) { [weak self] in
-            var captures: [ScreenCapture] = []
+            let captured: [ScreenCapture]
             if #available(macOS 14.0, *) {
                 if let sck = await ScreenCaptureManager.captureAllScreensImmediatelySCK() {
-                    captures = sck
+                    captured = sck
                 } else {
-                    captures = ScreenCaptureManager.captureAllScreensImmediately(context: context)
+                    captured = ScreenCaptureManager.captureAllScreensImmediately(context: context)
                 }
             } else {
-                captures = ScreenCaptureManager.captureAllScreensImmediately(context: context)
+                captured = ScreenCaptureManager.captureAllScreensImmediately(context: context)
             }
-            await MainActor.run { self?.installAndShowOverlays(captures, sessionID: sessionID, enableWindowSnap: enableWindowSnap) }
+            let weakSelf = self
+            await MainActor.run { weakSelf?.installAndShowOverlays(captured, sessionID: sessionID, enableWindowSnap: enableWindowSnap) }
         }
     }
 
@@ -303,7 +313,11 @@ final class ScreenshotSessionCoordinator {
         // Encoding a 4K/5K capture to PNG takes hundreds of milliseconds and used
         // to run right here on the main thread, stalling the post-capture UI.
         let autoSave = PreferencesManager.shared.isScreenshotAutoSaveEnabled
+        if ClipyProcessRole.isUIWorker { UIWorkerClient.shared.beginAsyncWork() }
         Task.detached(priority: .userInitiated) {
+            defer {
+                if ClipyProcessRole.isUIWorker { UIWorkerClient.shared.endAsyncWork() }
+            }
             // Cooperative-pool threads have no per-work-item autorelease drain;
             // without this the encoder's intermediate bitmaps linger on the
             // thread until it picks up unrelated work.

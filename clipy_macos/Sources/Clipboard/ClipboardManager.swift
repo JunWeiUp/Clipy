@@ -7,8 +7,8 @@ import CryptoKit
 class ClipboardManager {
     static let shared = ClipboardManager()
 
-    private let pasteboard: NSPasteboard
-    private var changeCount: Int
+    let pasteboard: NSPasteboard
+    var changeCount: Int
     private var timer: Timer?
     private var pollingObserverTokens: [NSObjectProtocol] = []
     private var workspaceObserverTokens: [NSObjectProtocol] = []
@@ -61,12 +61,6 @@ class ClipboardManager {
     private var pasteEventTap: CFMachPort?
     private var pasteEventTapRunLoopSource: CFRunLoopSource?
 
-    private let encoder: JSONEncoder = {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        return encoder
-    }()
-
     private let decoder: JSONDecoder = {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
@@ -117,31 +111,30 @@ class ClipboardManager {
         try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
         self.fileHistoryURL = appSupport.appendingPathComponent("file_history.json")
 
-        HistoryRepository.shared.migrateFromLegacyJSONIfNeeded()
+        if !ClipyProcessRole.isUIWorker {
+            HistoryRepository.shared.migrateFromLegacyJSONIfNeeded()
+        }
         loadHistory()
+        guard !ClipyProcessRole.isUIWorker else { return }
         migrateFileHistoryToMainIfNeeded()
         startPolling()
         startPasteUsageMonitoringIfNeeded()
-        
-        // Initialize recent content hashes from existing history
         updateRecentContentHashes()
 
-        // Maintenance work (index cleanup/backfill, orphan pruning) is not needed
-        // for first paint; run it shortly after launch off the critical path.
+        // Maintenance work (index cleanup/backfill, orphan pruning) runs off the critical path
+        // and off the main thread so OCRSubprocess never stalls hotkeys or UIWorker IPC.
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self else { return }
-            HistoryRepository.shared.clearTextSearchIndexes()
-            self.backfillSearchIndexesIfNeeded()
-            self.applyHistoryLimit()
-            self.schedulePruneUnreferencedMediaFiles()
-        }
-
-        // 预热首屏数据：后台跑一次摘要查询，让 SQLite 缓存页提前暖起来，
-        // 避免第一次打开菜单时 fetchSummaries 因启动期 DB 队列争用而阻塞卡顿。
-        // 结果丢弃，不写入 recentSummaries（仍由菜单打开时正式加载），零行为风险。
-        let warmupLimit = menuHistoryLimit
-        DispatchQueue.global(qos: .utility).async {
-            _ = HistoryRepository.shared.fetchSummaries(limit: warmupLimit)
+            self.ingestQueue.async { [weak self] in
+                guard let self else { return }
+                HistoryRepository.shared.clearTextSearchIndexes()
+                self.backfillSearchIndexesIfNeeded()
+                DispatchQueue.main.async {
+                    self.applyHistoryLimit()
+                    self.schedulePruneUnreferencedMediaFiles()
+                    AppDatabase.shared.shrinkMemory()
+                }
+            }
         }
     }
     
@@ -236,7 +229,7 @@ class ClipboardManager {
 
     
     private func loadHistory() {
-        if HistoryMediaStore.shared.consumeLegacyMigrationNeeded() {
+        if !ClipyProcessRole.isUIWorker, HistoryMediaStore.shared.consumeLegacyMigrationNeeded() {
             reimportHistoryForLegacyMediaMigration()
         }
         isHistoryCountStale = true
@@ -254,6 +247,7 @@ class ClipboardManager {
 
     /// 打开菜单前同步检查剪贴板，避免轮询防抖导致记录滞后。
     func refreshFromPasteboardIfNeeded() {
+        if ClipyProcessRole.isUIWorker { workerRefreshPasteboard(); return }
         guard pasteboard.changeCount != changeCount else { return }
         lastCheckTime = Date()
         pendingContentCheck = false
@@ -268,7 +262,7 @@ class ClipboardManager {
         }
     }
 
-    private func reloadLoadedSummaries() {
+    func reloadLoadedSummaries() {
         isHistoryCountStale = true
         guard isMenuMemoryRetained else { return }
         recentSummaries = repository.fetchSummaries(limit: menuHistoryLimit)
@@ -289,13 +283,18 @@ class ClipboardManager {
     /// disabled until it finishes so the two passes can't interleave.
     private(set) var isReencryptingHistory = false
 
+    func setWorkerReencryptingFlag(_ active: Bool) {
+        isReencryptingHistory = active
+    }
+
     /// Flips at-rest encryption and rewrites every referenced media file.
     ///
-    /// The rewrite runs off the main thread — with a large history it is
-    /// thousands of file reads, AES passes and atomic writes, which used to
-    /// freeze the Settings window for the duration.
+    /// Paths are snapshotted inside `ingestQueue` so prior queued writes are included,
+    /// and the preference flag flips after the rewrite completes (with magic-header
+    /// decryption keeping reads self-healing throughout).
     @discardableResult
     func setHistoryEncryptionEnabled(_ enabled: Bool, completion: ((Bool) -> Void)? = nil) -> Bool {
+        if ClipyProcessRole.isUIWorker { return workerSetHistoryEncryptionEnabled(enabled, completion: completion) }
         let previous = PreferencesManager.shared.isHistoryEncryptionEnabled
         guard previous != enabled else {
             completion?(true)
@@ -306,13 +305,17 @@ class ClipboardManager {
             return false
         }
 
-        PreferencesManager.shared.isHistoryEncryptionEnabled = enabled
         isReencryptingHistory = true
-        let paths = repository.referencedStoragePaths()
+        if enabled {
+            HistoryThumbnailCache.removeAllThumbnailFiles()
+        }
         ingestQueue.async { [weak self] in
-            HistoryMediaStore.shared.reencryptReferencedFiles(keeping: paths, wasEncrypted: previous)
+            guard let self else { return }
+            let paths = self.repository.referencedStoragePaths()
+            HistoryMediaStore.shared.reencryptReferencedFiles(keeping: paths, wasEncrypted: previous, targetEncrypted: enabled)
             DispatchQueue.main.async {
-                self?.isReencryptingHistory = false
+                PreferencesManager.shared.isHistoryEncryptionEnabled = enabled
+                self.isReencryptingHistory = false
                 NotificationCenter.default.post(name: .historyEncryptionDidFinish, object: nil)
                 completion?(true)
             }
@@ -358,9 +361,14 @@ class ClipboardManager {
         timer = newTimer
     }
 
+    func refreshPollingInterval() {
+        adjustPollingInterval()
+    }
+
     private func adjustPollingInterval() {
         let hasVisibleWindows = NSApp.windows.contains { $0.isVisible && !($0 is NSPanel) }
-        let desired = (NSApp.isActive || hasVisibleWindows) ? minCheckInterval : idleCheckInterval
+        let workerActive = ClipyProcessRole.isResidentHost && UIWorkerHost.shared.hasActiveWorker
+        let desired = (NSApp.isActive || hasVisibleWindows || workerActive) ? minCheckInterval : idleCheckInterval
         if desired != currentPollInterval {
             startPollingTimer(interval: desired)
         }
@@ -578,8 +586,17 @@ class ClipboardManager {
     }
 
     func recordUsageIfPasteboardMatchesHistory() {
-        guard let payload = readPasteboardPayload() else { return }
-        let item = historyItem(from: payload)
+        // Only match cheap text/file payloads on ⌘V; reading full image/PDF/RTF
+        // blobs off NSPasteboard and writing them to HistoryMediaStore on every
+        // paste wastes disk I/O and spikes resident memory.
+        let item: HistoryItem
+        if let fileURLs = readFileURLsFromPasteboard(), !fileURLs.isEmpty {
+            item = .files(fileURLs)
+        } else if let text = pasteboard.string(forType: .string), !text.isEmpty {
+            item = .text(text)
+        } else {
+            return
+        }
         guard let entry = historyEntry(matching: item) else { return }
         recordHistoryUsage(entry)
         moveHistoryEntryToFront(entry)
@@ -608,8 +625,23 @@ class ClipboardManager {
     }
 
     func ingestCapturedImage(_ pngData: Data, copyToPasteboard: Bool = true) {
-        let store = HistoryMediaStore.shared
-        let path = store.store(data: pngData, kind: .image)
+        if ClipyProcessRole.isUIWorker { workerIngestCapturedImage(pngData, copyToPasteboard: copyToPasteboard); return }
+        let path = HistoryMediaStore.shared.store(data: pngData, kind: .image)
+        commitCapturedImagePath(path, copyToPasteboard: copyToPasteboard)
+    }
+
+    /// Background-safe variant used by Resident Host IPC so PNG storage happens off the main thread.
+    func ingestCapturedImageFromBackground(_ pngData: Data, copyToPasteboard: Bool, completion: @escaping () -> Void) {
+        ingestQueue.async { [weak self] in
+            let path = autoreleasepool { HistoryMediaStore.shared.store(data: pngData, kind: .image) }
+            DispatchQueue.main.async {
+                self?.commitCapturedImagePath(path, copyToPasteboard: copyToPasteboard)
+                completion()
+            }
+        }
+    }
+
+    private func commitCapturedImagePath(_ path: String, copyToPasteboard: Bool) {
         let item = HistoryItem.image(path)
         if let hash = contentHash(for: item) {
             lastSyncHash = hash
@@ -632,7 +664,7 @@ class ClipboardManager {
             sourceBundleId: sourceBundleId,
             lastKnownSyncHash: lastSyncHash,
             recentRemoteHashes: Set(recentRemoteHashes.map { $0.hash }),
-            pasteboardPlainText: pasteboard.string(forType: .string),
+            pasteboardPlainText: nil,
             date: date
         )
         finalizeHistoryInsert(prepared)
@@ -702,19 +734,21 @@ class ClipboardManager {
         notifyHistoryChanged()
     }
 
-    private func notifyHistoryChanged() {
+    func notifyHistoryChanged() {
         onHistoryChanged?()
         NotificationCenter.default.post(name: .clipboardHistoryDidChange, object: nil)
     }
     
     func handleRemoteSync(content: String, hash: String) {
-        let effectiveHash = hash.isEmpty
-            ? (contentHash(for: .text(content)) ?? UUID().uuidString)
-            : hash
+        let normalizedHash = contentHash(for: .text(content))
+        let effectiveHash = hash.isEmpty ? (normalizedHash ?? UUID().uuidString) : hash
         appLog("Handling remote sync: \(effectiveHash.prefix(8))")
 
-        lastSyncHash = effectiveHash
+        lastSyncHash = normalizedHash ?? effectiveHash
         rememberRemoteHash(effectiveHash)
+        if let normalizedHash, normalizedHash != effectiveHash {
+            rememberRemoteHash(normalizedHash)
+        }
 
         pasteboard.clearContents()
         pasteboard.setString(content, forType: .string)
@@ -737,11 +771,6 @@ class ClipboardManager {
     private func rememberRemoteHash(_ hash: String) {
         recentRemoteHashes.append((hash: hash, at: Date()))
         pruneRemoteHashes()
-    }
-
-    private func wasRecentlyRemote(_ hash: String) -> Bool {
-        pruneRemoteHashes()
-        return recentRemoteHashes.contains { $0.hash == hash }
     }
 
     private func pruneRemoteHashes() {
@@ -778,6 +807,7 @@ class ClipboardManager {
     }
 
     func removeHistoryEntry(_ entry: HistoryEntry) {
+        if ClipyProcessRole.isUIWorker { workerRemoveHistoryEntry(entry); return }
         let hash = entry.contentHash ?? contentHash(for: entry.item)
         guard repository.delete(contentHash: hash, item: entry.item) else { return }
         reloadLoadedSummaries()
@@ -790,6 +820,7 @@ class ClipboardManager {
     /// caller can offer undo via `restoreHistoryEntries(_:)`.
     @discardableResult
     func removeHistoryEntries(_ entries: [HistoryEntry]) -> [HistoryEntry] {
+        if ClipyProcessRole.isUIWorker { return workerRemoveHistoryEntries(entries) }
         guard !entries.isEmpty else { return [] }
         var removed: [HistoryEntry] = []
         for entry in entries {
@@ -811,6 +842,7 @@ class ClipboardManager {
     /// files survive until the delayed prune (30s), which only drops files no
     /// row references, so restoring within that window keeps content intact.
     func restoreHistoryEntries(_ entries: [HistoryEntry]) {
+        if ClipyProcessRole.isUIWorker { workerRestoreHistoryEntries(entries); return }
         guard !entries.isEmpty else { return }
         for entry in entries {
             _ = repository.insertOrReplace(entry)
@@ -829,6 +861,7 @@ class ClipboardManager {
     }
 
     func togglePin(for entry: HistoryEntry) {
+        if ClipyProcessRole.isUIWorker { workerTogglePin(for: entry); return }
         let hash = entry.contentHash ?? contentHash(for: entry.item)
         guard repository.update(contentHash: hash, item: entry.item, transform: { stored in
             stored.isPinned.toggle()
@@ -839,6 +872,7 @@ class ClipboardManager {
     }
 
     func clearHistory() {
+        if ClipyProcessRole.isUIWorker { workerClearHistory(); return }
         _ = repository.deleteAll()
         HistoryMediaStore.shared.removeAllManagedFiles()
         HistoryThumbnailCache.removeAllThumbnailFiles()
@@ -856,6 +890,7 @@ class ClipboardManager {
     }
 
     func applyHistoryLimit() {
+        if ClipyProcessRole.isUIWorker { workerApplyHistoryLimit(); return }
         let previousTotal = totalHistoryCount
         repository.trimToLimit(maxHistoryItems)
         trimExpiredHistory()
@@ -867,6 +902,7 @@ class ClipboardManager {
     }
 
     func moveHistoryEntryToFront(_ entry: HistoryEntry) {
+        if ClipyProcessRole.isUIWorker { workerMoveHistoryEntryToFront(entry); return }
         let hash = entry.contentHash ?? contentHash(for: entry.item)
         guard let updated = repository.update(contentHash: hash, item: entry.item, transform: { stored in
             stored.date = Date()
@@ -894,8 +930,13 @@ class ClipboardManager {
     }
 
     func writePlainTextToPasteboard(_ item: HistoryItem, textPath: String? = nil) {
+        if ClipyProcessRole.isUIWorker { workerWritePlainTextToPasteboard(item, textPath: textPath); return }
+        writeResolvedPlainTextToPasteboard(plainText(for: item, textPath: textPath))
+    }
+
+    func writeResolvedPlainTextToPasteboard(_ text: String?) {
         pasteboard.clearContents()
-        if let text = plainText(for: item, textPath: textPath) {
+        if let text {
             pasteboard.setString(text, forType: .string)
             changeCount = pasteboard.changeCount
         }
@@ -976,17 +1017,21 @@ class ClipboardManager {
 
         var changed = false
         for entry in pending {
-            if let built = buildSearchIndex(for: entry) {
-                if let hash = entry.contentHash {
-                    if repository.updateSearchIndex(contentHash: hash, text: built) {
-                        changed = true
-                    }
+            if let built = buildSearchIndex(for: entry), let hash = entry.contentHash {
+                if repository.updateSearchIndex(contentHash: hash, text: built) {
+                    changed = true
                 }
             }
-            scheduleImageOCRIfNeeded(for: entry)
+            if case .image = entry.item {
+                DispatchQueue.main.async { [weak self] in
+                    self?.scheduleImageOCRIfNeeded(for: entry)
+                }
+            }
         }
         if changed {
-            notifyHistoryChanged()
+            DispatchQueue.main.async { [weak self] in
+                self?.notifyHistoryChanged()
+            }
         }
     }
 
@@ -1025,73 +1070,6 @@ class ClipboardManager {
         }
     }
 
-    func writeToPasteboard(_ item: HistoryItem, textPath: String? = nil) {
-        let store = HistoryMediaStore.shared
-        pasteboard.clearContents()
-        switch item {
-        case .text:
-            if let text = plainText(for: item, textPath: textPath) {
-                pasteboard.setString(text, forType: .string)
-            }
-        case .image(let path):
-            if let data = store.data(at: path) {
-                // HistoryMediaStore persists images as PNG; declaring them
-                // .tiff made receivers try (and fail) to decode PNG bytes as TIFF.
-                pasteboard.setData(data, forType: .png)
-            }
-        case .rtf(let path):
-            if let data = store.data(at: path) {
-                pasteboard.setData(data, forType: .rtf)
-            }
-        case .pdf(let path):
-            if let data = store.data(at: path) {
-                pasteboard.setData(data, forType: .pdf)
-            }
-        case .html(let path):
-            if let data = store.data(at: path) {
-                pasteboard.setData(data, forType: .html)
-                if let str = HistoryPreviewSupport.htmlString(from: data) {
-                    pasteboard.setString(str, forType: .string)
-                }
-                let fileURLs = fileURLsFromHTMLData(data)
-                if !fileURLs.isEmpty {
-                    pasteboard.writeObjects(fileURLs as [NSURL])
-                }
-            }
-        case .files(let urls):
-            pasteboard.writeObjects(urls as [NSURL])
-        }
-        changeCount = pasteboard.changeCount
-    }
-
-    func writeFileNamesToPasteboard(_ urls: [URL]) {
-        let text = urls.map(\.lastPathComponent).joined(separator: "\n")
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        changeCount = pasteboard.changeCount
-    }
-
-    func copyFileNamesToPasteboard(_ urls: [URL], simulatePaste: Bool = true) {
-        writeFileNamesToPasteboard(urls)
-        guard simulatePaste, AccessibilityManager.ensureTrustedForPaste() else { return }
-        paste()
-    }
-
-    // Persisted text items contain only a preview; keep the original file
-    // reference when copying a history entry from the menu.
-    func copyToPasteboard(_ entry: HistoryEntry, simulatePaste: Bool = true) {
-        copyToPasteboard(entry.item, textPath: entry.textPath, simulatePaste: simulatePaste)
-    }
-
-    func copyToPasteboard(_ item: HistoryItem, textPath: String? = nil, simulatePaste: Bool = true) {
-        writeToPasteboard(item, textPath: textPath)
-        if case .files = item { return }
-        guard simulatePaste, itemSupportsAutoPaste(item) else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            self.simulatePasteIfTrusted()
-        }
-    }
-
     #if CLIPY_CORE_TESTS
     init(testPasteboard: NSPasteboard) {
         self.pasteboard = testPasteboard
@@ -1099,191 +1077,4 @@ class ClipboardManager {
         self.fileHistoryURL = FileManager.default.temporaryDirectory.appendingPathComponent("unused-history.json")
     }
     #endif
-
-    private func itemSupportsAutoPaste(_ item: HistoryItem) -> Bool {
-        switch item {
-        case .text, .html, .rtf:
-            return true
-        default:
-            return false
-        }
-    }
-
-    func simulatePasteIfTrusted() {
-        startPasteUsageMonitoringIfNeeded()
-        guard AccessibilityManager.ensureTrustedForPaste() else { return }
-        paste()
-    }
-
-    /// A validated Smart Switch target receives one key pair addressed to its PID.
-    /// Returning true confirms dispatch only, not insertion in the remote editor.
-    func simulatePasteIfTrusted(to pid: pid_t) -> Bool {
-        guard AccessibilityManager.isTrusted,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              let source = CGEventSource(stateID: .combinedSessionState),
-              let down = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false) else { return false }
-        startPasteUsageMonitoringIfNeeded()
-        down.flags = .maskCommand
-        up.flags = .maskCommand
-        down.postToPid(pid)
-        up.postToPid(pid)
-        return true
-    }
-    
-    private func paste() {
-        let source = CGEventSource(stateID: .combinedSessionState)
-        
-        // Command + V Key Down
-        let vKeyDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true)
-        vKeyDown?.flags = .maskCommand
-        
-        // Command + V Key Up
-        let vKeyUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false)
-        vKeyUp?.flags = .maskCommand
-        
-        vKeyDown?.post(tap: .cghidEventTap)
-        vKeyUp?.post(tap: .cghidEventTap)
-    }
-    
-    private func isSameHistoryItem(_ entry: HistoryEntry, as item: HistoryItem, contentHash hash: String?) -> Bool {
-        if let existingHash = entry.contentHash, let hash = hash {
-            return existingHash == hash
-        }
-        
-        switch (entry.item, item) {
-        case (.text(let s1), .text(let s2)):
-            return s1 == s2
-        case (.files(let u1), .files(let u2)):
-            return u1 == u2
-        case (.image(let p1), .image(let p2)),
-             (.rtf(let p1), .rtf(let p2)),
-             (.pdf(let p1), .pdf(let p2)),
-             (.html(let p1), .html(let p2)):
-            return p1 == p2
-        default:
-            return false
-        }
-    }
-
-    /// Resolves LAN-syncable plain text even when history stores HTML/RTF rich content.
-    private func plainTextForLANSync(
-        from item: HistoryItem,
-        pasteboardPlainText: String?
-    ) -> (text: String, hash: String)? {
-        if let pasted = pasteboardPlainText?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !pasted.isEmpty,
-           let hash = contentHash(for: .text(pasted)) {
-            return (pasted, hash)
-        }
-
-        if case .text(let str) = item, let hash = contentHash(for: item) {
-            return (str, hash)
-        }
-
-        let store = HistoryMediaStore.shared
-        switch item {
-        case .html(let path):
-            guard let data = store.data(at: path),
-                  let html = HistoryPreviewSupport.htmlString(from: data) else { return nil }
-            let plain = stripHTMLTags(html).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !plain.isEmpty, let hash = contentHash(for: .text(plain)) else { return nil }
-            return (plain, hash)
-        case .rtf(let path):
-            guard let data = store.data(at: path),
-                  let attributed = NSAttributedString(rtf: data, documentAttributes: nil) else { return nil }
-            let plain = attributed.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !plain.isEmpty, let hash = contentHash(for: .text(plain)) else { return nil }
-            return (plain, hash)
-        default:
-            return nil
-        }
-    }
-
-    private func stripHTMLTags(_ html: String) -> String {
-        html.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-    }
-    
-    private func contentHash(for item: HistoryItem) -> String? {
-        switch item {
-        case .text(let str):
-            let normalized = str.trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "\r\n", with: "\n")
-                .replacingOccurrences(of: "\r", with: "\n")
-            guard let data = normalized.data(using: .utf8) else { return nil }
-            return sha256Hex(data)
-        case .image(let path):
-            return HistoryMediaStore.shared.contentHash(forPath: path)
-        case .rtf(let path):
-            return HistoryMediaStore.shared.contentHash(forPath: path)
-        case .pdf(let path):
-            return HistoryMediaStore.shared.contentHash(forPath: path)
-        case .html(let path):
-            return HistoryMediaStore.shared.contentHash(forPath: path)
-        case .files(let urls):
-            let s = urls.map(\.absoluteString).joined(separator: "\n")
-            guard let data = s.data(using: .utf8) else { return nil }
-            return sha256Hex(data)
-        }
-    }
-
-    private func readFileURLsFromPasteboard() -> [URL]? {
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [
-            .urlReadingFileURLsOnly: true,
-        ]) as? [URL], !urls.isEmpty {
-            return urls
-        }
-
-        let legacyType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
-        if let paths = pasteboard.propertyList(forType: legacyType) as? [String], !paths.isEmpty {
-            return paths.map { URL(fileURLWithPath: $0) }
-        }
-
-        if let fileURLString = pasteboard.string(forType: .fileURL) {
-            if let url = URL(string: fileURLString), url.isFileURL {
-                return [url]
-            }
-            if fileURLString.hasPrefix("/") {
-                return [URL(fileURLWithPath: fileURLString)]
-            }
-        }
-
-        return nil
-    }
-
-    private func fileURLsFromHTMLData(_ data: Data) -> [URL] {
-        guard let html = HistoryPreviewSupport.htmlString(from: data) else { return [] }
-        return fileURLsFromHTML(html)
-    }
-
-    private func fileURLsFromHTML(_ html: String) -> [URL] {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"href=\"(file://[^\"]+)\""#,
-            options: .caseInsensitive
-        ) else { return [] }
-
-        var urls: [URL] = []
-        let range = NSRange(html.startIndex..., in: html)
-        regex.enumerateMatches(in: html, options: [], range: range) { match, _, _ in
-            guard let match, match.numberOfRanges > 1,
-                  let urlRange = Range(match.range(at: 1), in: html) else { return }
-            let urlString = String(html[urlRange])
-            if let url = URL(string: urlString), url.isFileURL {
-                urls.append(url)
-            }
-        }
-        return urls
-    }
-
-    func revealInFinder(for entry: HistoryEntry) {
-        guard let urls = entry.item.fileURLs else { return }
-        FilePathDisplay.revealInFinder(urls: urls)
-    }
-
-    private func sha256Hex(_ data: Data) -> String {
-        let digest = CryptoKit.SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
-    }
 }

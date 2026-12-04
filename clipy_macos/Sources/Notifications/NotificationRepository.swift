@@ -25,7 +25,9 @@ final class NotificationRepository {
             .appendingPathComponent("ClipyClone", isDirectory: true)
         legacyJSONURL = appSupport.appendingPathComponent("notifications.json")
         _ = AppDatabase.shared
-        migrateFromLegacyJSONIfNeeded()
+        if !ClipyProcessRole.isUIWorker {
+            migrateFromLegacyJSONIfNeeded()
+        }
     }
 
     func count() -> Int {
@@ -226,6 +228,24 @@ final class NotificationRepository {
     }
 
     @discardableResult
+    func delete(ids: [String]) -> Int {
+        guard !ids.isEmpty else { return 0 }
+        return queue.sync {
+            guard let db else { return 0 }
+            guard sqliteExec(db, "BEGIN IMMEDIATE", context: "notification batch delete begin") else { return 0 }
+            var total = 0
+            for id in ids {
+                total += deleteByIdLocked(id)
+            }
+            if !sqliteExec(db, "COMMIT", context: "notification batch delete commit") {
+                sqliteExec(db, "ROLLBACK", context: "notification batch delete rollback")
+                return 0
+            }
+            return total
+        }
+    }
+
+    @discardableResult
     func delete(matching request: NotificationManager.NotificationDismissRequest) -> Int {
         queue.sync { deleteMatchingLocked(request) }
     }
@@ -329,15 +349,31 @@ final class NotificationRepository {
             if isContentDuplicate(existing, incoming: entry) {
                 return .replacedDuplicate(removedId: existing.id)
             }
-            _ = archiveInPlaceLocked(existing)
-            _ = insertLocked(entry)
-            return .inserted
+            guard let db, sqliteExec(db, "BEGIN IMMEDIATE", context: "notification upsert wechat begin") else {
+                _ = archiveInPlaceLocked(existing)
+                _ = insertLocked(entry)
+                return .inserted
+            }
+            let ok = archiveInPlaceLocked(existing) && insertLocked(entry)
+            if ok && sqliteExec(db, "COMMIT", context: "notification upsert wechat commit") {
+                return .inserted
+            }
+            sqliteExec(db, "ROLLBACK", context: "notification upsert wechat rollback")
+            return .updated
         }
 
         if let duplicateId = findDuplicateIdLocked(for: entry) {
+            guard let db, sqliteExec(db, "BEGIN IMMEDIATE", context: "notification upsert dedupe begin") else {
+                _ = deleteByIdLocked(duplicateId)
+                _ = insertLocked(entry)
+                return .replacedDuplicate(removedId: duplicateId)
+            }
             _ = deleteByIdLocked(duplicateId)
-            _ = insertLocked(entry)
-            return .replacedDuplicate(removedId: duplicateId)
+            if insertLocked(entry) && sqliteExec(db, "COMMIT", context: "notification upsert dedupe commit") {
+                return .replacedDuplicate(removedId: duplicateId)
+            }
+            sqliteExec(db, "ROLLBACK", context: "notification upsert dedupe rollback")
+            return .updated
         }
 
         _ = insertLocked(entry)

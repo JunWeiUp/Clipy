@@ -1,6 +1,8 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
+import PDFKit
 import Vision
 
 /// All recognition runs in a throwaway child, including empty/error cases.
@@ -18,6 +20,26 @@ enum OCRSubprocess {
         } catch {
             // Do not log image paths or recognized text.
             appLog("OCR worker failed: \(error.localizedDescription)", level: .warning)
+            return nil
+        }
+    }
+
+    /// Extracts plain text from PDF or RTF in the throwaway child process so
+    /// PDFKit and AppKit's RTF/TextKit engines never load into the Resident Host.
+    static func extractDocumentText(data: Data, kind: OCRRequestKind) -> String? {
+        guard kind == .pdfText || kind == .rtfText, !data.isEmpty else { return nil }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clipy-doc-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let ext = kind == .pdfText ? "pdf" : "rtf"
+            let fileURL = directory.appendingPathComponent("input.\(ext)")
+            try data.write(to: fileURL, options: .atomic)
+            let response = try perform(OCRRequest(path: fileURL.path, maxPixelSize: 1, kind: kind), task: OCRTask())
+            return response.text.isEmpty ? nil : response.text
+        } catch {
             return nil
         }
     }
@@ -80,6 +102,9 @@ enum OCRSubprocess {
                 let input = try FileHandle.standardInput.read(upToCount: 65_537) ?? Data()
                 guard input.count <= 65_536 else { throw OCRServiceError.resultTooLarge }
                 let request = try JSONDecoder().decode(OCRRequest.self, from: input)
+                if request.kind == .pdfText || request.kind == .rtfText {
+                    return try extractDocument(request: request).validated()
+                }
                 guard request.maxPixelSize > 0, request.maxPixelSize <= 16_384,
                       request.matchingPatterns.count <= 32,
                       request.matchingPatterns.allSatisfy({ $0.utf8.count <= 2_048 }),
@@ -115,9 +140,46 @@ enum OCRSubprocess {
         ] as CFDictionary)
     }
 
+    private static func extractDocument(request: OCRRequest) throws -> OCRResponse {
+        let data = try Data(contentsOf: URL(fileURLWithPath: request.path))
+        let extracted: String
+        switch request.kind {
+        case .pdfText:
+            guard let document = PDFDocument(data: data) else {
+                return OCRResponse(status: .success, observations: [])
+            }
+            let limit = min(document.pageCount, 5)
+            var parts: [String] = []
+            for index in 0..<limit {
+                guard let page = document.page(at: index), let text = page.string else { continue }
+                parts.append(text)
+                if parts.joined().count >= 1000 { break }
+            }
+            extracted = parts.joined(separator: "\n")
+        case .rtfText:
+            guard let attributed = try? NSAttributedString(
+                data: data,
+                options: [.documentType: NSAttributedString.DocumentType.rtf],
+                documentAttributes: nil
+            ) else {
+                return OCRResponse(status: .success, observations: [])
+            }
+            extracted = attributed.string
+        default:
+            return OCRResponse(status: .success, observations: [])
+        }
+        let trimmed = String(extracted.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2048))
+        guard !trimmed.isEmpty else {
+            return OCRResponse(status: .success, observations: [])
+        }
+        return OCRResponse(status: .success, observations: [OCRTextObservation(text: trimmed, boundingBox: .zero)])
+    }
+
     private static func recognize(image: CGImage, request: OCRRequest) throws -> OCRResponse {
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         switch request.kind {
+        case .pdfText, .rtfText:
+            return OCRResponse(status: .success, observations: [])
         case .faces:
             let detect = VNDetectFaceRectanglesRequest()
             try handler.perform([detect])

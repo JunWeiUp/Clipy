@@ -119,9 +119,11 @@ final class RecordingEngine: NSObject {
         state = .recording
         writerSession?.resume(addingPausedDuration: pausedFor)
         progressTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            self.elapsedSeconds += 1
-            self.onProgress?(self.elapsedSeconds)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.elapsedSeconds += 1
+                self.onProgress?(self.elapsedSeconds)
+            }
         }
         onPauseChanged?(false)
     }
@@ -244,9 +246,11 @@ final class RecordingEngine: NSObject {
             await MainActor.run {
                 self.elapsedSeconds = 0
                 self.progressTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                    guard let self = self else { return }
-                    self.elapsedSeconds += 1
-                    self.onProgress?(self.elapsedSeconds)
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.elapsedSeconds += 1
+                        self.onProgress?(self.elapsedSeconds)
+                    }
                 }
             }
 

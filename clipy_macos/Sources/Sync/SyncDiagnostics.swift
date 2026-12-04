@@ -55,6 +55,10 @@ final class SyncDiagnostics {
     }
 
     func reset() {
+        if ClipyProcessRole.isUIWorker {
+            _ = UIWorkerClient.shared.requestSync(.syncDiagnosticsReset)
+            return
+        }
         lock.lock(); records.removeAll(); lock.unlock()
     }
 }
@@ -72,6 +76,9 @@ extension SyncManager {
     /// One row per peer that is authorized, online, has queued frames, or has
     /// recorded activity. Online first, then by name.
     func diagnosticsRows() -> [DiagnosticsRow] {
+        if ClipyProcessRole.isUIWorker {
+            return workerDiagnosticsRows()
+        }
         var records = diagnostics.snapshot()
         let online = syncQueue.sync { Set(sessions.keys) }
         let pending = PendingSyncRepository.shared.pendingCounts()

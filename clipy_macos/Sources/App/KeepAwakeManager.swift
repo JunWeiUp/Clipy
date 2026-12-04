@@ -228,6 +228,11 @@ final class KeepAwakeManager: ObservableObject {
     /// Quick toggle: stops a running session, otherwise starts one with the last-used duration.
     @discardableResult
     func toggle() -> Bool {
+        if isWorkerProxy {
+            guard let resp = UIWorkerClient.shared.requestSync(.keepAwakeToggle) else { return false }
+            if let snap = resp.keepAwakeState { applyWorkerSnapshot(snap) }
+            return resp.ok
+        }
         if isEnabled { stop(); return true }
         return start(minutes: settings.lastDurationMinutes)
     }
@@ -235,6 +240,11 @@ final class KeepAwakeManager: ObservableObject {
     /// Compatibility with the old on/off API.
     @discardableResult
     func setEnabled(_ enabled: Bool) -> Bool {
+        if isWorkerProxy {
+            guard let resp = UIWorkerClient.shared.requestSync(.keepAwakeSetEnabled(enabled: enabled)) else { return false }
+            if let snap = resp.keepAwakeState { applyWorkerSnapshot(snap) }
+            return resp.ok
+        }
         if enabled == isEnabled { return true }
         return enabled ? start(minutes: settings.lastDurationMinutes) : { stop(); return true }()
     }
@@ -243,6 +253,11 @@ final class KeepAwakeManager: ObservableObject {
     @discardableResult
     func start(minutes: Int) -> Bool {
         precondition(Thread.isMainThread)
+        if isWorkerProxy {
+            guard let resp = UIWorkerClient.shared.requestSync(.keepAwakeStartMinutes(minutes: max(0, minutes))) else { return false }
+            if let snap = resp.keepAwakeState { applyWorkerSnapshot(snap) }
+            return resp.ok
+        }
         let minutes = max(0, minutes)
         mutateSettings { $0.lastDurationMinutes = minutes }
         let end: KeepAwakeEnd = minutes == 0 ? .indefinite : .until(env.now().addingTimeInterval(TimeInterval(minutes * 60)))
@@ -253,6 +268,11 @@ final class KeepAwakeManager: ObservableObject {
     @discardableResult
     func start(until date: Date) -> Bool {
         precondition(Thread.isMainThread)
+        if isWorkerProxy {
+            guard let resp = UIWorkerClient.shared.requestSync(.keepAwakeStartUntil(timestamp: date.timeIntervalSince1970)) else { return false }
+            if let snap = resp.keepAwakeState { applyWorkerSnapshot(snap) }
+            return resp.ok
+        }
         var target = date
         let now = env.now()
         while target <= now { target = target.addingTimeInterval(86_400) }
@@ -263,6 +283,11 @@ final class KeepAwakeManager: ObservableObject {
     @discardableResult
     func start(untilExitOf pid: Int32, bundleID: String?, name: String) -> Bool {
         precondition(Thread.isMainThread)
+        if isWorkerProxy {
+            guard let resp = UIWorkerClient.shared.requestSync(.keepAwakeStartUntilAppExit(pid: pid, bundleID: bundleID, name: name)) else { return false }
+            if let snap = resp.keepAwakeState { applyWorkerSnapshot(snap) }
+            return resp.ok
+        }
         guard env.isProcessRunning(pid) else { return false }
         return begin(.appExit(bundleID: bundleID, pid: pid, name: name))
     }
@@ -270,6 +295,12 @@ final class KeepAwakeManager: ObservableObject {
     /// Adds time to a timed session (an indefinite one stays indefinite).
     func extend(by seconds: TimeInterval) {
         precondition(Thread.isMainThread)
+        if isWorkerProxy {
+            if let snap = UIWorkerClient.shared.requestSync(.keepAwakeExtend(seconds: seconds))?.keepAwakeState {
+                applyWorkerSnapshot(snap)
+            }
+            return
+        }
         guard var current = session, case .until(let date) = current.end else { return }
         current.end = .until(max(date, env.now()).addingTimeInterval(seconds))
         current.presetMinutes = nil
@@ -281,6 +312,12 @@ final class KeepAwakeManager: ObservableObject {
     /// Ends the session and returns the Mac to normal sleep.
     func stop() {
         precondition(Thread.isMainThread)
+        if isWorkerProxy {
+            if let snap = UIWorkerClient.shared.requestSync(.keepAwakeStop)?.keepAwakeState {
+                applyWorkerSnapshot(snap)
+            }
+            return
+        }
         finish(.user)
     }
 
@@ -318,12 +355,40 @@ final class KeepAwakeManager: ObservableObject {
 
     // MARK: Settings
 
+    private var isWorkerProxy: Bool { ClipyProcessRole.isUIWorker && self === KeepAwakeManager.shared }
+
+    func applyWorkerSnapshot(_ snapshot: KeepAwakeStateSnapshot) {
+        let apply = {
+            self.session = snapshot.session
+            self.settings = snapshot.settings
+            self.isActive = snapshot.isActive
+            self.isPausedOnBattery = snapshot.isPausedOnBattery
+            self.lastError = snapshot.lastError
+            self.lastStopReason = snapshot.parsedStopReason
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
     /// Switching while active acquires the new assertion before releasing the old one
     /// (see `acquireAssertion`), so idle sleep is never allowed in between.
     func setMode(_ mode: KeepAwakeMode) { update { $0.mode = mode } }
 
     func update(_ change: (inout KeepAwakeSettings) -> Void) {
         precondition(Thread.isMainThread)
+        if isWorkerProxy {
+            var copy = settings
+            change(&copy)
+            guard copy != settings else { return }
+            settings = copy
+            if let snap = UIWorkerClient.shared.requestSync(.keepAwakeUpdateSettings(settings: copy))?.keepAwakeState {
+                applyWorkerSnapshot(snap)
+            }
+            return
+        }
         mutateSettings(change)
         guard isEnabled else { return }
         installMonitors()
@@ -572,7 +637,7 @@ enum KeepAwakeDiagnostics {
                     preventsDisplaySleep: displayTypes.contains(type)))
             }
         }
-        return result.sorted { ($0.pid == getpid() ? 0 : 1, $0.process) < ($1.pid == getpid() ? 0 : 1, $1.process) }
+        return result.sorted { (ClipyProcessRole.isOwnProcess($0.pid) ? 0 : 1, $0.process) < (ClipyProcessRole.isOwnProcess($1.pid) ? 0 : 1, $1.process) }
     }
 
     private static func processName(_ pid: Int32) -> String {

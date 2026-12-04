@@ -91,6 +91,9 @@ enum HistorySearchIndexBuilder {
     }
 
     private static func rtfPlainText(from data: Data) -> String? {
+        if ClipyProcessRole.isResidentHost {
+            return OCRSubprocess.extractDocumentText(data: data, kind: .rtfText)
+        }
         guard let attributed = try? NSAttributedString(
             data: data,
             options: [.documentType: NSAttributedString.DocumentType.rtf],
@@ -100,6 +103,9 @@ enum HistorySearchIndexBuilder {
     }
 
     private static func pdfPlainText(from data: Data) -> String? {
+        if ClipyProcessRole.isResidentHost {
+            return OCRSubprocess.extractDocumentText(data: data, kind: .pdfText)
+        }
         guard let document = PDFDocument(data: data) else { return nil }
         let limit = min(document.pageCount, 5)
         var parts: [String] = []

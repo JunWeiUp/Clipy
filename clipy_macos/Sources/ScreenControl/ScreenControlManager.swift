@@ -17,7 +17,7 @@ final class ScreenControlManager {
         return dictionary["CGSSessionScreenIsLocked"] as? Bool ?? false
     }
     var configured: Bool {
-        do { return (try ScreenControlSecurity.read("password"))?.isEmpty == false }
+        do { return try ScreenControlSecurity.exists("password") }
         catch {
             appLog("ScreenControl credential unavailable status=\((error as NSError).code)", level: .warning)
             return false
@@ -35,6 +35,12 @@ final class ScreenControlManager {
         observers.removeAll()
         onChange = nil
     }
+    /// Called on Resident Host when UI Worker mutates credentials so any in-flight
+    /// `awaitState` confirmation is invalidated alongside observer notification.
+    func notifyExternalChange() {
+        generation += 1
+        onChange?()
+    }
     func configure(password: String) throws {
         guard !busy, Self.locked == false, !password.isEmpty, password.utf8.count <= 1024,
               !password.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw failure("Invalid password or session") }
@@ -42,14 +48,26 @@ final class ScreenControlManager {
         let record = try node.record(withRecordType: kODRecordTypeUsers, name: NSUserName(), attributes: nil)
         try record.verifyPassword(password)
         generation += 1
-        defer { onChange?() }
+        defer {
+            if ClipyProcessRole.isUIWorker {
+                UIWorkerClient.shared.sendOneWay(.screenControlChanged)
+            } else {
+                onChange?()
+            }
+        }
         try ScreenControlSecurity.save(Data(password.utf8), account: "password")
         // Retire the old optional control secret; it no longer grants access.
         try? ScreenControlSecurity.save(nil, account: "control-key")
     }
     func disable() throws {
         generation += 1
-        defer { onChange?() }
+        defer {
+            if ClipyProcessRole.isUIWorker {
+                UIWorkerClient.shared.sendOneWay(.screenControlChanged)
+            } else {
+                onChange?()
+            }
+        }
         try ScreenControlSecurity.save(nil, account: "password")
         try? ScreenControlSecurity.save(nil, account: "control-key")
     }
@@ -65,8 +83,15 @@ final class ScreenControlManager {
         }
         busy = true
         let capturedGeneration = generation
-        let password = action == "unlock" ? (try? ScreenControlSecurity.read("password")) : nil
+        var password = action == "unlock" ? (try? ScreenControlSecurity.read("password")) : nil
         DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                if password != nil {
+                    let count = password!.count
+                    password!.resetBytes(in: 0..<count)
+                    password = nil
+                }
+            }
             var result = "ok"
             if action == "lock" {
                 // Native lock shortcut, never a password-bearing event.

@@ -72,6 +72,16 @@ struct LogView: View {
             }
         }
         .frame(minWidth: AppWindowSize.listMin.width, minHeight: AppWindowSize.listMin.height)
+        .onAppear {
+            if ClipyProcessRole.isUIWorker {
+                logManager.loadRecentFromDisk()
+            }
+        }
+        .onReceive(Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()) { _ in
+            if ClipyProcessRole.isUIWorker {
+                logManager.loadRecentFromDisk()
+            }
+        }
     }
 
     private func colorForLevel(_ level: LogManager.LogLevel) -> Color {

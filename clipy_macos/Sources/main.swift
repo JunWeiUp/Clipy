@@ -15,6 +15,12 @@ if CommandLine.arguments.contains(SyncRelayCLI.argument) {
     SyncRelayCLI.run()
 }
 
+#if !CLIPY_CORE_TESTS
+if ClipyProcessRole.isUIWorker {
+    UIWorkerClient.run()
+}
+#endif
+
 #if CLIPY_CORE_TESTS
 if CommandLine.arguments.contains("--clipy-history-selection-tests") {
     runHistorySelectionApplicationTests()
@@ -99,6 +105,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var menuController: MenuController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if ClipyProcessRole.isResidentHost {
+            // Keep CFNetwork/URLSession from holding response caches in the resident agent.
+            URLCache.shared = URLCache(memoryCapacity: 0, diskCapacity: 0)
+        }
         PreferencesManager.shared.appAppearance.apply()
         // Existing installations already have a database or sync identity. Only
         // seed the first-run guide for a new installation; it remains available
@@ -116,20 +126,41 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         LogManager.shared.startSession()
         CrashReporter.install()
         SystemNotificationRouter.shared.install()
-        setupMainMenu()
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(languageDidChange),
-            name: .appLanguageDidChange,
-            object: nil
-        )
+        if !ClipyProcessRole.isResidentHost {
+            setupMainMenu()
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(languageDidChange),
+                name: .appLanguageDidChange,
+                object: nil
+            )
+        }
         if !KeepAwakeManager.shared.restoreSavedState() { appLog("Keep Awake: could not restore saved session at launch", level: .warning) }
         menuController = MenuController()
+        if ClipyProcessRole.isResidentHost {
+            // Materialize canonical syncPeerId before spawning UI workers so first-launch
+            // onboarding never creates a conflicting UUID in UserDefaults.
+            _ = PreferencesManager.shared.syncPeerId
+            UserDefaults.standard.synchronize()
+            UIWorkerHost.shared.onReloadHotKeys = { [weak self] in
+                self?.menuController?.registerGlobalHotKeysAndReturnWordStatus() ?? true
+            }
+            UIWorkerHost.shared.onWorkerPresenceChanged = { _ in
+                ClipboardManager.shared.refreshPollingInterval()
+            }
+            UIWorkerHost.shared.start()
+        }
         MemoryFootprintReclaimer.registerIdleHandlers()
         LaunchAtLoginManager.syncWithPreference()
         SyncManager.shared.start()
         if defaults.object(forKey: OnboardingWindow.completedKey) != nil && !defaults.bool(forKey: OnboardingWindow.completedKey) {
-            DispatchQueue.main.async { OnboardingWindow.shared.show() }
+            DispatchQueue.main.async {
+                if ClipyProcessRole.isResidentHost {
+                    UIWorkerHost.shared.showOnboarding()
+                } else {
+                    OnboardingWindow.shared.show()
+                }
+            }
         }
         print("Clipy clone started!")
     }
@@ -140,6 +171,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if ClipyProcessRole.isResidentHost {
+            UIWorkerHost.shared.shutdown()
+        }
         KeepAwakeManager.shared.releaseForTermination()
     }
 

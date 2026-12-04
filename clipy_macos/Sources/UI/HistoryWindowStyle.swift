@@ -252,7 +252,7 @@ final class HistoryPopupMenu: NSObject {
             target.actions.append(item.action)
             menu.addItem(menuItem)
         }
-        withExtendedLifetime(target) {
+        _ = withExtendedLifetime(target) {
             menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
         }
     }

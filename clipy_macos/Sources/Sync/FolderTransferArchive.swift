@@ -158,7 +158,7 @@ enum FolderTransferArchive {
               end.u16(8) == count, end.u16(20) == 0, count > 0, count <= maxEntries,
               centralOffset + centralSize + 22 == length else { throw Failure.invalidArchive }
         _ = try components(folderName)
-        guard !folderName.contains("/") else { throw Failure.invalidArchive }
+        guard !folderName.contains("/"), !folderName.hasPrefix(".") else { throw Failure.invalidArchive }
         try input.seek(toOffset: UInt64(centralOffset))
         var entries: [Entry] = []
         var paths = Set<String>()

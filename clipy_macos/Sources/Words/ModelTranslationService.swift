@@ -59,6 +59,18 @@ struct ModelTranslationConfiguration: Codable {
         return result
     }
 
+    /// Normalized `scheme://host[:port]` origin used to prevent sending a saved API key
+    /// to an unrelated unsaved endpoint URL during model discovery.
+    var endpointOrigin: String? {
+        guard let url = try? validatedURL(requireModel: false),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased() else { return nil }
+        if let port = url.port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+
     func save() throws {
         _ = try validatedURL()
         UserDefaults.standard.set(try JSONEncoder().encode(self), forKey: "modelTranslation.configuration")
@@ -88,9 +100,10 @@ enum ModelTranslationKeychain {
             guard status == errSecSuccess || status == errSecItemNotFound else { throw ModelTranslationError.credential }
             return
         }
-        let attributes = [kSecValueData as String: Data(key.utf8)]
+        var attributes: [String: Any] = [kSecValueData as String: Data(key.utf8)]
         var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
+            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             status = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw ModelTranslationError.credential }
@@ -106,8 +119,15 @@ final class ModelTranslationService: NSObject, URLSessionTaskDelegate {
         completionHandler(nil) // Never forward credentials or input to a redirect.
     }
 
+    private static func validateBearerKey(_ key: String) throws {
+        guard !key.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || $0 == "\r" || $0 == "\n" }) else {
+            throw ModelTranslationError.configuration
+        }
+    }
+
     static func request(_ text: String, configuration: ModelTranslationConfiguration,
                         key: String, direction: WordTranslation.Direction) throws -> URLRequest {
+        try validateBearerKey(key)
         var request = URLRequest(url: try configuration.validatedURL())
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -148,6 +168,7 @@ final class ModelTranslationService: NSObject, URLSessionTaskDelegate {
     }
 
     static func modelsRequest(configuration: ModelTranslationConfiguration, key: String) throws -> URLRequest {
+        try validateBearerKey(key)
         var request = URLRequest(url: try configuration.modelsURL())
         request.httpMethod = "GET"
         if !key.isEmpty { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }

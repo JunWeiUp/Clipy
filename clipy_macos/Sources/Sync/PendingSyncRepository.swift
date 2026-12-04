@@ -29,8 +29,8 @@ final class PendingSyncRepository {
     // MARK: - Write
 
     /// Insert (or replace) a pending frame for a peer. Same (peerId, hash) is
-    /// upserted via the PRIMARY KEY so a redelivery attempt doesn't duplicate.
-    /// Returns false if the per-peer cap would be exceeded.
+    /// upserted via the PRIMARY KEY; if the peer exceeds `maxPerPeer`, the oldest
+    /// rows are evicted so newest copies are never dropped.
     @discardableResult
     func enqueue(
         peerId: String,
@@ -42,15 +42,12 @@ final class PendingSyncRepository {
         maxPerPeer: Int
     ) -> Bool {
         queue.sync {
-            guard let db else { return false }
-            // Opportunistic TTL sweep: drop frames older than the cutoff.
-            let cutoff = Date().addingTimeInterval(-ttl).timeIntervalSince1970
-            sqliteExec(db, "DELETE FROM pending_sync WHERE enqueue_at < \(cutoff)",
-                       context: "pending_sync TTL sweep")
+            guard let db, maxPerPeer > 0 else { return false }
+            guard sqliteExec(db, "BEGIN IMMEDIATE", context: "pending_sync enqueue begin") else { return false }
 
-            // Per-peer cap: avoid unbounded growth if a peer never ACKs.
-            let count = peerCountLocked(peerId)
-            if count >= maxPerPeer { return false }
+            // Opportunistic TTL sweep with parameterized cutoff.
+            let cutoff = Date().addingTimeInterval(-ttl).timeIntervalSince1970
+            deleteOlderThanLocked(cutoff)
 
             var stmt: OpaquePointer?
             let sql = """
@@ -59,6 +56,7 @@ final class PendingSyncRepository {
             """
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
                 sqliteLogFailure(db, "pending_sync enqueue prepare")
+                sqliteExec(db, "ROLLBACK", context: "pending_sync enqueue rollback")
                 return false
             }
             defer { sqlite3_finalize(stmt) }
@@ -72,6 +70,29 @@ final class PendingSyncRepository {
             sqlite3_bind_double(stmt, 5, enqueueAt.timeIntervalSince1970)
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 sqliteLogFailure(db, "pending_sync enqueue step")
+                sqliteExec(db, "ROLLBACK", context: "pending_sync enqueue rollback")
+                return false
+            }
+
+            // Evict oldest excess frames for this peer beyond maxPerPeer.
+            let pruneSQL = """
+            DELETE FROM pending_sync
+            WHERE peer_id = ? AND rowid NOT IN (
+                SELECT rowid FROM pending_sync WHERE peer_id = ?
+                ORDER BY enqueue_at DESC, rowid DESC LIMIT ?
+            )
+            """
+            var pruneStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, pruneSQL, -1, &pruneStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(pruneStmt) }
+                bindText(pruneStmt, 1, peerId)
+                bindText(pruneStmt, 2, peerId)
+                sqlite3_bind_int(pruneStmt, 3, Int32(clamping: maxPerPeer))
+                _ = sqlite3_step(pruneStmt)
+            }
+
+            guard sqliteExec(db, "COMMIT", context: "pending_sync enqueue commit") else {
+                sqliteExec(db, "ROLLBACK", context: "pending_sync enqueue rollback")
                 return false
             }
             return true
@@ -181,8 +202,17 @@ final class PendingSyncRepository {
     func removeAll(forPeer peerId: String) {
         queue.sync {
             guard let db else { return }
-            sqliteExec(db, "DELETE FROM pending_sync WHERE peer_id = '\(peerId.replacingOccurrences(of: "'", with: "''"))'",
-                       context: "pending_sync removeAll peer")
+            var stmt: OpaquePointer?
+            let sql = "DELETE FROM pending_sync WHERE peer_id = ?"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                sqliteLogFailure(db, "pending_sync removeAll prepare")
+                return
+            }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, peerId)
+            if sqlite3_step(stmt) != SQLITE_DONE {
+                sqliteLogFailure(db, "pending_sync removeAll step")
+            }
         }
     }
 
@@ -197,14 +227,22 @@ final class PendingSyncRepository {
     /// Sweep expired frames older than `ttl`. Called on startup.
     func cleanOld(ttl: TimeInterval) {
         queue.sync {
-            guard let db else { return }
             let cutoff = Date().addingTimeInterval(-ttl).timeIntervalSince1970
-            sqliteExec(db, "DELETE FROM pending_sync WHERE enqueue_at < \(cutoff)",
-                       context: "pending_sync cleanOld")
+            deleteOlderThanLocked(cutoff)
         }
     }
 
     // MARK: - Private helpers
+
+    private func deleteOlderThanLocked(_ cutoff: TimeInterval) {
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        let sql = "DELETE FROM pending_sync WHERE enqueue_at < ?"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_double(stmt, 1, cutoff)
+        _ = sqlite3_step(stmt)
+    }
 
     private func peerCountLocked(_ peerId: String) -> Int {
         guard let db else { return 0 }

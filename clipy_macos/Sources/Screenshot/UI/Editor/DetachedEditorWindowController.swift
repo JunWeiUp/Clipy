@@ -1,5 +1,5 @@
 import Cocoa
-import Vision
+@preconcurrency import Vision
 import CoreImage
 
 /// Editor window that intercepts Cmd+Q to close itself instead of quitting the app.
