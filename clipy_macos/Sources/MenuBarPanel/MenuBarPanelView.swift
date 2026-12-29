@@ -4,7 +4,7 @@ import SwiftUI
 struct MenuBarPanelView: View {
     @ObservedObject var model: MenuBarPanelModel
     @ObservedObject var overflow: MenuBarOverflowManager
-    @ObservedObject private var keepAwake = KeepAwakeManager.shared
+    @ObservedObject var keepAwake: KeepAwakeManager = .shared
     @EnvironmentObject private var language: AppLanguageObserver
     @State private var showingLastIcon = false
     @State private var refreshingDevices = false
@@ -388,8 +388,9 @@ struct MenuBarPanelView: View {
     private var toolList: some View {
         VStack(spacing: 0) {
             ForEach(model.visibleTools, id: \.rawValue) { tool in
-                toolRow(tool.title, detail: tool.hint, symbol: tool.symbol,
-                        status: tool == .keepAwake ? KeepAwakeFormat.status(keepAwake) : nil,
+                toolRow(tool.title, detail: tool.hint,
+                        symbol: tool == .keepAwake ? KeepAwakeFormat.symbol(keepAwake) : tool.symbol,
+                        status: tool == .keepAwake ? KeepAwakeFormat.panelStatus(keepAwake) : nil,
                         active: tool == .keepAwake && keepAwake.isEnabled) { model.useTool(tool) }
                     .id("t:" + tool.rawValue)
                     .background(model.selectedID == "t:" + tool.rawValue ? AppColor.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
@@ -485,18 +486,20 @@ struct MenuBarPanelView: View {
     private var keepAwakeControl: some View {
         let on = keepAwake.isEnabled
         return TimelineView(.periodic(from: .now, by: 15)) { _ in
+            let statusText = KeepAwakeFormat.panelStatus(keepAwake)
+            let helpText = KeepAwakeFormat.help(keepAwake)
             HStack(spacing: 0) {
                 Button { model.useTool(.keepAwake) } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: !on ? "moon.zzz" : keepAwake.isPausedOnBattery ? "pause.circle" : "sun.max.fill")
+                        Image(systemName: KeepAwakeFormat.symbol(keepAwake))
                         Text(L10n.t(.keepAwakeTitle))
-                        Text(KeepAwakeFormat.status(keepAwake))
+                        Text(statusText)
                             .font(AppFont.caption.monospacedDigit()).foregroundStyle(on ? AppColor.accent : .secondary)
                     }.font(AppFont.secondary).lineLimit(1).padding(.leading, 8).padding(.trailing, 4)
                         .frame(height: 32).contentShape(Rectangle())
-                }.buttonStyle(.plain).help(L10n.t(.keepAwakeHint))
+                }.buttonStyle(.plain).help(helpText)
                     .accessibilityLabel(L10n.t(.keepAwakeTitle))
-                    .accessibilityValue(KeepAwakeFormat.status(keepAwake))
+                    .accessibilityValue(statusText)
                     .accessibilityAddTraits(on ? [.isSelected] : [])
                 Menu {
                     keepAwakeMenuItems
@@ -585,8 +588,9 @@ struct MenuBarPanelView: View {
                     }
                     Spacer()
                     if let status {
-                        Text(status).font(AppFont.caption)
+                        Text(status).font(AppFont.caption.monospacedDigit())
                             .foregroundStyle(active ? AppColor.accent : Color.secondary)
+                            .lineLimit(1)
                     } else {
                         Image(systemName: "chevron.right").font(AppFont.caption).foregroundStyle(.secondary)
                     }

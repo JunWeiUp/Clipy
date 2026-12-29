@@ -1,4 +1,5 @@
 import AppKit
+import IOKit.pwr_mgt
 import SwiftUI
 
 func runMenuBarPanelRegressionTests() {
@@ -108,6 +109,18 @@ func runMenuBarPanelRegressionTests() {
     check(openedWordBook, "Enter did not open selected tool")
     model.query = L10n.t(.panelToolsWordBook)
     check(model.matchingTools.contains(.wordBook), "search cannot find the visible vocabulary title")
+    do {
+        let prevArgs = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.setVolatileDomain(prevArgs, forName: UserDefaults.argumentDomain) }
+        var zhArgs = prevArgs; zhArgs["appLanguage"] = "zh"
+        UserDefaults.standard.setVolatileDomain(zhArgs, forName: UserDefaults.argumentDomain)
+        model.query = "屏幕常亮"
+        check(model.matchingTools.contains(.keepAwake), "Chinese search cannot find keep awake by display-on hint")
+        var enArgs = prevArgs; enArgs["appLanguage"] = "en"
+        UserDefaults.standard.setVolatileDomain(enArgs, forName: UserDefaults.argumentDomain)
+        model.query = "display"
+        check(model.matchingTools.contains(.keepAwake), "English search cannot find keep awake by display hint")
+    }
     model.query = ""
     model.useTool(.capture)
     check(model.page == .capture, "capture shortcut did not open detail page")
@@ -309,7 +322,15 @@ func runMenuBarPanelSnapshot() -> Never {
     }
     model.notificationCount = model.notifications.count
     overflow.refresh()
-    let root = MenuBarPanelView(model: model, overflow: overflow, activateIcon: { _ in }).environmentObject(AppLanguageObserver.shared)
+    var fixturePower = KeepAwakePowerSnapshot.ac
+    var fixtureAssertionID: IOPMAssertionID = 0
+    let keepAwake = KeepAwakeManager(
+        driver: KeepAwakeAssertionDriver(
+            acquire: { _, id in fixtureAssertionID += 1; id = fixtureAssertionID; return kIOReturnSuccess },
+            release: { _ in kIOReturnSuccess }),
+        preferenceStore: .memory(),
+        environment: .test(now: Date.init, power: { fixturePower }))
+    let root = MenuBarPanelView(model: model, overflow: overflow, keepAwake: keepAwake, activateIcon: { _ in }).environmentObject(AppLanguageObserver.shared)
     let window = NSPanel(contentRect: CGRect(origin: .zero, size: MenuBarPanelPolicy.preferredSize(page: .home, tab: .clipboard)), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
     window.backgroundColor = .windowBackgroundColor
@@ -319,13 +340,61 @@ func runMenuBarPanelSnapshot() -> Never {
     window.setContentSize(MenuBarPanelPolicy.preferredSize(page: .home, tab: .clipboard))
     window.center(); window.orderFrontRegardless()
     var step = 0
-    let steps = ["light-history", "light-tools", "dark-history", "dark-devices", "english-history", "dark-notifications", "short-notifications", "narrow-history", "light-devices", "english-devices", "empty-devices", "narrow-devices", "dark-tools", "english-tools", "narrow-tools"]
+    let steps = [
+        "light-history", "light-tools", "dark-history", "dark-devices", "english-history",
+        "dark-notifications", "short-notifications", "narrow-history", "light-devices",
+        "english-devices", "empty-devices", "narrow-devices", "dark-tools", "english-tools", "narrow-tools",
+        "keepawake-system-zh", "keepawake-system-timed-zh", "keepawake-system-paused-zh",
+        "keepawake-display-zh", "keepawake-display-timed-zh",
+        "keepawake-system-en", "keepawake-display-en", "keepawake-system-timed-en",
+        "keepawake-system-narrow-zh"
+    ]
     func prepare() {
-        UserDefaults.standard.setVolatileDomain(["appLanguage": step == 4 || step == 9 || step == 13 ? "en" : "zh"], forName: UserDefaults.argumentDomain)
+        let name = steps[step]
+        let isKeepAwakeCase = name.hasPrefix("keepawake-")
+        let isEnglish = isKeepAwakeCase ? name.hasSuffix("-en") : (step == 4 || step == 9 || step == 13)
+        UserDefaults.standard.setVolatileDomain(["appLanguage": isEnglish ? "en" : "zh"], forName: UserDefaults.argumentDomain)
         NotificationCenter.default.post(name: .appLanguageDidChange, object: nil)
         // UI localization alone does not translate example clipboard contents.
         // Reload the locale-specific fixture before the next native capture.
         model.refreshHistory()
+        fixturePower = .ac
+        keepAwake.stop()
+        keepAwake.update { $0.acPowerOnly = false; $0.mode = .system }
+        model.notificationCount = model.notifications.count
+        if isKeepAwakeCase {
+            let dark = name.contains("-timed-")
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            model.page = .home
+            model.tab = .clipboard
+            model.devices = deviceFixtures
+            model.selectedID = nil
+            if isEnglish { model.notificationCount = 120 }
+            let size = name.contains("-narrow-") ? CGSize(width: 420, height: 560)
+                : MenuBarPanelPolicy.preferredSize(page: .home, tab: .clipboard)
+            window.setContentSize(size)
+            switch name {
+            case "keepawake-system-zh", "keepawake-system-en", "keepawake-system-narrow-zh":
+                keepAwake.setMode(.system)
+                _ = keepAwake.start(minutes: 0)
+            case "keepawake-system-timed-zh", "keepawake-system-timed-en":
+                keepAwake.setMode(.system)
+                _ = keepAwake.start(minutes: 84)
+            case "keepawake-system-paused-zh":
+                keepAwake.setMode(.system)
+                keepAwake.update { $0.acPowerOnly = true }
+                fixturePower = KeepAwakePowerSnapshot(onBattery: true, batteryPercent: 68)
+                _ = keepAwake.start(minutes: 0)
+            case "keepawake-display-zh", "keepawake-display-en":
+                keepAwake.setMode(.display)
+                _ = keepAwake.start(minutes: 0)
+            case "keepawake-display-timed-zh":
+                keepAwake.setMode(.display)
+                _ = keepAwake.start(minutes: 84)
+            default: break
+            }
+            return
+        }
         let dark = step == 2 || step == 3 || step == 5 || step == 6 || step == 12
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         model.page = step == 5 || step == 6 ? .notifications : .home
@@ -349,7 +418,7 @@ func runMenuBarPanelSnapshot() -> Never {
         if step == steps.count { timer.invalidate(); window.orderOut(nil); print("Native panel snapshots saved."); exit(0) }
         prepare()
     }
-    withExtendedLifetime((model, overflow, window, timer)) { app.run() }
+    withExtendedLifetime((model, overflow, keepAwake, window, timer)) { app.run() }
     exit(0)
 }
 

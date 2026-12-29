@@ -135,10 +135,13 @@ struct WordWorkspaceView: View {
                 navigation.page = .utilities
             }
             TimelineView(.periodic(from: .now, by: 30)) { _ in
-                navigationRow(L10n.t(.keepAwakeTitle), symbol: keepAwake.isEnabled ? "sun.max" : "moon",
-                              selected: navigation.page == .keepAwake, trailing: KeepAwakeFormat.status(keepAwake)) {
+                let statusText = KeepAwakeFormat.status(keepAwake)
+                navigationRow(L10n.t(.keepAwakeTitle), symbol: KeepAwakeFormat.symbol(keepAwake),
+                              selected: navigation.page == .keepAwake, trailing: statusText) {
                     navigation.page = .keepAwake
                 }
+                .help(KeepAwakeFormat.help(keepAwake, includeMenuHint: false))
+                .accessibilityValue(statusText)
             }
             navigationRow(t("截图与录屏", "Screenshot & recording"), symbol: "camera", selected: false) {
                 ScreenshotSessionCoordinator.shared.startCapture(mode: .region, fromMenu: true)
@@ -173,13 +176,14 @@ struct WordWorkspaceView: View {
                     .foregroundStyle(selected ? AppColor.accent : WordsV3Style.text2)
                     .frame(width: 18)
                 Text(title).font(.system(size: 13, weight: selected ? .medium : .regular))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(.primary).lineLimit(1)
                 Spacer(minLength: 4)
                 if let count {
                     Text("\(count)").font(.system(size: 11.5).monospacedDigit()).foregroundStyle(WordsV3Style.text3)
                 }
                 if let trailing {
-                    Text(trailing).font(.system(size: 11.5)).foregroundStyle(WordsV3Style.text3)
+                    Text(trailing).font(.system(size: 11.5).monospacedDigit()).foregroundStyle(WordsV3Style.text3)
+                        .lineLimit(1)
                 }
             }
             .padding(.horizontal, 10).frame(height: 30)

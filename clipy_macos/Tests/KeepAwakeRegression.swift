@@ -197,5 +197,126 @@ func runKeepAwakeRegressionTests() {
         check(f.held.isEmpty, "deinit leaked a power assertion")
     }
 
-    print("Keep awake regressions passed (modes, timers, extend, AC-only, low battery, app exit, persistence, migration, failure).")
+    // 11. Status copy, symbols and dynamic tooltips distinguish system vs display in ZH and EN.
+    do {
+        let previousArgs = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer {
+            UserDefaults.standard.setVolatileDomain(previousArgs, forName: UserDefaults.argumentDomain)
+        }
+        func setLanguage(_ lang: String) {
+            var domain = previousArgs
+            domain["appLanguage"] = lang
+            UserDefaults.standard.setVolatileDomain(domain, forName: UserDefaults.argumentDomain)
+        }
+
+        let f = Fake()
+        let m = KeepAwakeManager(driver: f.driver, preferenceStore: .memory(), environment: f.env)
+
+        // Off (system mode remembered)
+        setLanguage("zh")
+        check(KeepAwakeFormat.symbol(m) == "moon.zzz", "off symbol wrong")
+        check(KeepAwakeFormat.status(m) == "已关闭", "zh off compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "已关闭", "zh off panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("保持系统唤醒") && KeepAwakeFormat.help(m).contains("⌄"), "zh off system help wrong")
+        check(!KeepAwakeFormat.help(m, includeMenuHint: false).contains("⌄"), "sidebar help must omit chevron hint")
+        setLanguage("en")
+        check(KeepAwakeFormat.status(m) == "Off", "en off compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "Off", "en off panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("Keep System Awake") && KeepAwakeFormat.help(m).contains("⌄"), "en off system help wrong")
+
+        // System mode, indefinite
+        check(m.start(minutes: 0), "start system indefinite failed")
+        check(KeepAwakeFormat.symbol(m) == "server.rack", "system active symbol wrong")
+        setLanguage("zh")
+        check(KeepAwakeFormat.status(m) == "系统唤醒", "zh system indefinite compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "仅系统 · 可灭屏", "zh system indefinite panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("熄灭和锁屏") && KeepAwakeFormat.help(m).contains("屏幕常亮"), "zh system help missing display sleep note")
+        setLanguage("en")
+        check(KeepAwakeFormat.status(m) == "System", "en system indefinite compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "System · display sleeps", "en system indefinite panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("sleeps and locks") && KeepAwakeFormat.help(m).contains("Keep Display On"), "en system help missing display sleep note")
+
+        // System mode, timed (84 min => 1:24)
+        check(m.start(minutes: 84), "start system timed failed")
+        check(KeepAwakeFormat.symbol(m) == "server.rack", "system timed symbol wrong")
+        setLanguage("zh")
+        check(KeepAwakeFormat.status(m) == "系统唤醒 · 1:24", "zh system timed compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "系统唤醒 · 1:24", "zh system timed panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("1:24") && KeepAwakeFormat.help(m).contains("熄灭和锁屏"), "zh system timed help wrong")
+        setLanguage("en")
+        check(KeepAwakeFormat.status(m) == "System · 1:24", "en system timed compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "System · 1:24", "en system timed panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("1:24") && KeepAwakeFormat.help(m).contains("sleeps and locks"), "en system timed help wrong")
+
+        // System mode, paused on battery
+        m.update { $0.acPowerOnly = true }
+        f.power = KeepAwakePowerSnapshot(onBattery: true, batteryPercent: 75)
+        m.reevaluate()
+        check(m.isPausedOnBattery, "expected paused on battery")
+        check(KeepAwakeFormat.symbol(m) == "pause.circle", "paused symbol wrong")
+        setLanguage("zh")
+        check(KeepAwakeFormat.status(m) == "已暂停", "zh system paused compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "系统唤醒 · 已暂停", "zh system paused panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("电池") && KeepAwakeFormat.help(m).contains("保持系统唤醒"), "zh system paused help wrong")
+        setLanguage("en")
+        check(KeepAwakeFormat.status(m) == "Paused", "en system paused compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "System · Paused", "en system paused panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("battery") && KeepAwakeFormat.help(m).contains("Keep System Awake"), "en system paused help wrong")
+
+        // Display mode, paused on battery
+        m.setMode(.display)
+        check(KeepAwakeFormat.symbol(m) == "pause.circle", "display paused symbol wrong")
+        setLanguage("zh")
+        check(KeepAwakeFormat.status(m) == "已暂停", "zh display paused compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "屏幕常亮 · 已暂停", "zh display paused panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("屏幕保持常亮"), "zh display paused help wrong")
+        setLanguage("en")
+        check(KeepAwakeFormat.status(m) == "Paused", "en display paused compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "Display · Paused", "en display paused panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("Keep Display On"), "en display paused help wrong")
+
+        // Display mode, timed (back on AC)
+        f.power = .ac
+        m.reevaluate()
+        check(KeepAwakeFormat.symbol(m) == "sun.max.fill", "display timed symbol wrong")
+        setLanguage("zh")
+        check(KeepAwakeFormat.status(m) == "屏幕常亮 · 1:24", "zh display timed compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "屏幕常亮 · 1:24", "zh display timed panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("1:24") && KeepAwakeFormat.help(m).contains("不会息屏或锁屏"), "zh display timed help wrong")
+        setLanguage("en")
+        check(KeepAwakeFormat.status(m) == "Display · 1:24", "en display timed compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "Display · 1:24", "en display timed panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("1:24") && KeepAwakeFormat.help(m).contains("auto-lock"), "en display timed help wrong")
+
+        // Display mode, indefinite
+        check(m.start(minutes: 0), "start display indefinite failed")
+        check(KeepAwakeFormat.symbol(m) == "sun.max.fill", "display indefinite symbol wrong")
+        setLanguage("zh")
+        check(KeepAwakeFormat.status(m) == "屏幕常亮", "zh display indefinite compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "屏幕常亮", "zh display indefinite panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("屏幕保持常亮") && KeepAwakeFormat.help(m).contains("不会息屏或锁屏"), "zh display indefinite help wrong")
+        setLanguage("en")
+        check(KeepAwakeFormat.status(m) == "Display on", "en display indefinite compact status wrong")
+        check(KeepAwakeFormat.panelStatus(m) == "Display on", "en display indefinite panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("Display stays on") && KeepAwakeFormat.help(m).contains("auto-lock"), "en display indefinite help wrong")
+
+        // Until app exits includes target app in tooltip
+        check(m.start(untilExitOf: 77, bundleID: "com.example", name: "Xcode"), "start until app exit failed")
+        setLanguage("zh")
+        check(KeepAwakeFormat.panelStatus(m) == "屏幕常亮", "zh app-exit display panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("Xcode"), "zh app-exit help missing app name")
+        setLanguage("en")
+        check(KeepAwakeFormat.panelStatus(m) == "Display on", "en app-exit display panel status wrong")
+        check(KeepAwakeFormat.help(m).contains("Xcode"), "en app-exit help missing app name")
+
+        // Off (display mode remembered)
+        m.stop()
+        check(KeepAwakeFormat.symbol(m) == "moon.zzz", "off after display symbol wrong")
+        setLanguage("zh")
+        check(KeepAwakeFormat.help(m).contains("屏幕保持常亮"), "zh off display help wrong")
+        setLanguage("en")
+        check(KeepAwakeFormat.help(m).contains("Keep Display On"), "en off display help wrong")
+    }
+
+    print("Keep awake regressions passed (modes, timers, extend, AC-only, low battery, app exit, persistence, migration, failure, localized status/symbols/help).")
 }

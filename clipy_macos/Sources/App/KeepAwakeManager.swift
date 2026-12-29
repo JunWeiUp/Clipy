@@ -687,11 +687,97 @@ enum KeepAwakeFormat {
         return t("\(minutes) 分钟", "\(minutes) min")
     }
 
-    /// Compact status for sidebar rows / panel chips.
+    /// SF Symbol reflecting off, paused, system-awake, or display-on state.
+    static func symbol(_ manager: KeepAwakeManager) -> String {
+        guard manager.isEnabled else { return "moon.zzz" }
+        if manager.isPausedOnBattery { return "pause.circle" }
+        switch manager.settings.mode {
+        case .system: return "server.rack"
+        case .display: return "sun.max.fill"
+        }
+    }
+
+    /// Compact mode-aware status for narrow containers (e.g. sidebar trailing).
     static func status(_ manager: KeepAwakeManager) -> String {
         guard manager.isEnabled else { return t("已关闭", "Off") }
         if manager.isPausedOnBattery { return t("已暂停", "Paused") }
-        if let remaining = manager.remaining { return short(remaining) }
-        return t("已开启", "On")
+        let mode = manager.settings.mode
+        if let remaining = manager.remaining {
+            let prefix = mode == .system ? t("系统唤醒", "System") : t("屏幕常亮", "Display")
+            return "\(prefix) · \(short(remaining))"
+        }
+        switch mode {
+        case .system: return t("系统唤醒", "System")
+        case .display: return t("屏幕常亮", "Display on")
+        }
+    }
+
+    /// Explicit mode status for the menu bar panel footer and tool search rows.
+    static func panelStatus(_ manager: KeepAwakeManager) -> String {
+        guard manager.isEnabled else { return t("已关闭", "Off") }
+        let mode = manager.settings.mode
+        if manager.isPausedOnBattery {
+            let prefix = mode == .system ? t("系统唤醒", "System") : t("屏幕常亮", "Display")
+            return "\(prefix) · \(t("已暂停", "Paused"))"
+        }
+        if let remaining = manager.remaining {
+            let prefix = mode == .system ? t("系统唤醒", "System") : t("屏幕常亮", "Display")
+            return "\(prefix) · \(short(remaining))"
+        }
+        switch mode {
+        case .system: return t("仅系统 · 可灭屏", "System · display sleeps")
+        case .display: return t("屏幕常亮", "Display on")
+        }
+    }
+
+    /// Dynamic tooltip describing the current state, display/lock behavior, and optional switch hint.
+    static func help(_ manager: KeepAwakeManager, includeMenuHint: Bool = true) -> String {
+        let mode = manager.settings.mode
+        guard manager.isEnabled else {
+            switch mode {
+            case .system:
+                let base = t("已关闭。点击将开启「保持系统唤醒」（屏幕仍会按系统设置熄灭和锁屏）",
+                             "Off. Click to start Keep System Awake (the display still sleeps and locks normally)")
+                return includeMenuHint
+                    ? base + t("；点右侧 ⌄ 可切换为屏幕常亮或设置时长", "; click ⌄ on the right to switch to Keep Display On or set a duration.")
+                    : base + t("。", ".")
+            case .display:
+                let base = t("已关闭。点击将开启「屏幕保持常亮」（闲置不会息屏或锁屏）",
+                             "Off. Click to start Keep Display On (prevents idle screen sleep and auto-lock)")
+                return includeMenuHint
+                    ? base + t("；点右侧 ⌄ 可切换模式或设置时长", "; click ⌄ on the right to change mode or duration.")
+                    : base + t("。", ".")
+            }
+        }
+        let detailSuffix: String
+        if let remaining = manager.remaining {
+            detailSuffix = t("（剩余 \(short(remaining))）", " (\(short(remaining)) left)")
+        } else if let app = manager.targetAppName {
+            detailSuffix = t("（直到「\(app)」退出）", " (until \(app) quits)")
+        } else {
+            detailSuffix = ""
+        }
+        if manager.isPausedOnBattery {
+            let modeName = mode == .system ? t("保持系统唤醒", "Keep System Awake") : t("屏幕保持常亮", "Keep Display On")
+            let base = t("当前使用电池，已暂停「\(modeName)」\(detailSuffix)，接回电源后自动恢复",
+                         "Paused on battery (\(modeName)\(detailSuffix)); resumes automatically on power adapter")
+            return includeMenuHint
+                ? base + t("；点右侧 ⌄ 可切换模式或时长", ". Click ⌄ on the right to change mode or duration.")
+                : base + t("。", ".")
+        }
+        switch mode {
+        case .system:
+            let base = t("系统保持唤醒\(detailSuffix)，屏幕仍会按系统设置熄灭和锁屏",
+                         "System stays awake\(detailSuffix), while the display still sleeps and locks normally")
+            return includeMenuHint
+                ? base + t("；点右侧 ⌄ 可切换为屏幕常亮", "; click ⌄ on the right to switch to Keep Display On.")
+                : base + t("。", ".")
+        case .display:
+            let base = t("屏幕保持常亮\(detailSuffix)，闲置不会息屏或锁屏",
+                         "Display stays on\(detailSuffix), preventing idle screen sleep and auto-lock")
+            return includeMenuHint
+                ? base + t("；点右侧 ⌄ 可切换模式或时长", "; click ⌄ on the right to change mode or duration.")
+                : base + t("。", ".")
+        }
     }
 }
