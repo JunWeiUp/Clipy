@@ -17,7 +17,7 @@ dependencies:
   qr_flutter: 4.1.0
   mobile_scanner: 7.4.2
   sodium: 4.0.2
-  flutter_secure_storage: 10.0.0
+  flutter_secure_storage: 10.3.4
   flutter:
     sdk: flutter
   flutter_localizations:
